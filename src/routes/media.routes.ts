@@ -230,7 +230,7 @@ router.patch('/:id', requireAuth, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const auth = res.locals.auth;
-    if (!canManageTenant(auth?.role) && !canAccessAdmin(auth?.role)) {
+    if (!canManageTenant(auth?.role) && !canAccessAdmin(auth?.role, auth?.adminScreens)) {
       return res.status(403).json({ success: false, error: 'Forbidden' });
     }
 
@@ -269,7 +269,7 @@ router.delete('/:id', requireAuth, requireTenantAdmin, async (req: Request, res:
   try {
     const { id } = req.params;
     const auth = res.locals.auth;
-    if (!canManageTenant(auth?.role) && !canAccessAdmin(auth?.role)) {
+    if (!canManageTenant(auth?.role) && !canAccessAdmin(auth?.role, auth?.adminScreens)) {
       return res.status(403).json({ success: false, error: 'Forbidden' });
     }
 

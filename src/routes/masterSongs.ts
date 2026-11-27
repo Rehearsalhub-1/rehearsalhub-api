@@ -7,7 +7,8 @@ const router = Router();
 
 function requireMasterEditor(req: Request, res: Response, next: any): void {
   const role = String(res.locals.auth?.role || '').toLowerCase();
-  if (!canAccessAdmin(role)) {
+  const adminScreens = res.locals.auth?.adminScreens;
+  if (!canAccessAdmin(role, adminScreens)) {
     res.status(403).json({ success: false, error: 'Forbidden' });
     return;
   }
