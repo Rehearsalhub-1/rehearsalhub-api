@@ -1,19 +1,9 @@
 import { Router, Request, Response } from 'express';
 import prisma from '../lib/prisma';
-import { requireAuth } from '../auth/auth.middleware';
-import { canAccessAdmin } from '../auth/permissions';
+import { requireAuth, requireAdminScreen } from '../auth/auth.middleware';
 
 const router = Router();
-
-function requireMasterEditor(req: Request, res: Response, next: any): void {
-  const role = String(res.locals.auth?.role || '').toLowerCase();
-  const adminScreens = res.locals.auth?.adminScreens;
-  if (!canAccessAdmin(role, adminScreens)) {
-    res.status(403).json({ success: false, error: 'Forbidden' });
-    return;
-  }
-  next();
-}
+const requireMasterEditor = requireAdminScreen('master_library');
 
 // GET /master-songs — Returns official Public Master Songs with optional pagination & search
 router.get('/', async (req: Request, res: Response) => {

@@ -147,6 +147,44 @@ export function requireTenantAdmin(req: Request, res: Response, next: NextFuncti
 }
 
 /**
+ * Centralized guard for screen-scoped admin mutations.
+ * - Full admin roles (`canManageTenant(role)`) are always permitted.
+ * - Scoped members (`adminScreens`) are permitted only if their JWT includes
+ *   at least one of `allowedScreens` (or any screen if `allowedScreens` is empty).
+ * - Regular members without matching screens receive `403 Forbidden`.
+ */
+export function requireAdminScreen(...allowedScreens: string[]) {
+  const normalizedAllowed = allowedScreens.map((s) => s.toLowerCase());
+  return function screenGuard(req: Request, res: Response, next: NextFunction): void {
+    const auth = res.locals.auth;
+    if (!auth) {
+      res.status(401).json({ success: false, error: 'Unauthorized' });
+      return;
+    }
+
+    if (canManageTenant(auth.role)) {
+      next();
+      return;
+    }
+
+    const userScreens: string[] = Array.isArray(auth.adminScreens)
+      ? auth.adminScreens.map((s: unknown) => String(s).toLowerCase())
+      : [];
+
+    const hasMatch =
+      userScreens.length > 0 &&
+      (normalizedAllowed.length === 0 || normalizedAllowed.some((s) => userScreens.includes(s)));
+
+    if (hasMatch) {
+      next();
+      return;
+    }
+
+    res.status(403).json({ success: false, error: 'Forbidden' });
+  };
+}
+
+/**
  * Strict role check ensuring ONLY Zone Administrators and HQ Admins
  * can create churches, edit church details, delete churches, or assign church coordinators.
  */

@@ -1,4 +1,4 @@
-/** Merge Supabase column fields with firestore-shaped `raw_data` for Mobile and Web clients. */
+/** Merge relational Prisma columns with legacy `rawData` fields for API response compatibility. */
 export function mergeRawRow<T extends { id: string; rawData?: unknown }>(
   row: T,
 ): Record<string, unknown> {

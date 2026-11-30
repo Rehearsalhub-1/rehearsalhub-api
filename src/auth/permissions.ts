@@ -1,3 +1,20 @@
+export const ADMIN_SCREEN_IDS = [
+  'attendance',
+  'programs',
+  'master_library',
+  'media',
+  'schedule',
+  'submitted_songs',
+  'members',
+  'notifications',
+  'churches',
+  'geofence',
+  'categories',
+  'support_chat',
+] as const;
+
+export type AdminScreenId = (typeof ADMIN_SCREEN_IDS)[number];
+
 export type PlatformRole =
   | 'super_admin'
   | 'admin'
