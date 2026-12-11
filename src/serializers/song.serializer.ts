@@ -1,6 +1,23 @@
 import { broadcast } from '../ws/wsServer';
 
 /**
+ * Returns true only for strings that are genuine playable audio URLs or upload paths.
+ * Prevents internal metadata values like "unheard", "heard", or "zone-001" from being
+ * mistaken for an audio track URL.
+ */
+export function isPlayableAudioUrl(val: unknown): val is string {
+  if (typeof val !== 'string') return false;
+  const trimmed = val.trim();
+  if (!trimmed) return false;
+  return (
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('file://')
+  );
+}
+
+/**
  * Extracts a canonical primary audio URL and stem map across all legacy and current field formats.
  */
 export function resolveAudio(song: any): { audioUrl: string; audioUrls: Record<string, string> } {
@@ -11,30 +28,42 @@ export function resolveAudio(song: any): { audioUrl: string; audioUrls: Record<s
   if (song.audio_urls && typeof song.audio_urls === 'object' && !Array.isArray(song.audio_urls)) {
     Object.assign(urlsObj, song.audio_urls);
   }
-  if (song.sopranoUrl || song.soprano_url) urlsObj.soprano = song.sopranoUrl || song.soprano_url;
-  if (song.altoUrl || song.alto_url) urlsObj.alto = song.altoUrl || song.alto_url;
-  if (song.tenorUrl || song.tenor_url) urlsObj.tenor = song.tenorUrl || song.tenor_url;
-  if (song.bassUrl || song.bass_url) urlsObj.bass = song.bassUrl || song.bass_url;
-  if (song.leadVocalUrl || song.lead_vocal_url) urlsObj.lead = song.leadVocalUrl || song.lead_vocal_url;
-  if (song.instrumentalUrl || song.instrumental_url) urlsObj.instrumental = song.instrumentalUrl || song.instrumental_url;
+  if (isPlayableAudioUrl(song.sopranoUrl || song.soprano_url)) urlsObj.soprano = (song.sopranoUrl || song.soprano_url).trim();
+  if (isPlayableAudioUrl(song.altoUrl || song.alto_url)) urlsObj.alto = (song.altoUrl || song.alto_url).trim();
+  if (isPlayableAudioUrl(song.tenorUrl || song.tenor_url)) urlsObj.tenor = (song.tenorUrl || song.tenor_url).trim();
+  if (isPlayableAudioUrl(song.bassUrl || song.bass_url)) urlsObj.bass = (song.bassUrl || song.bass_url).trim();
+  if (isPlayableAudioUrl(song.leadVocalUrl || song.lead_vocal_url)) urlsObj.lead = (song.leadVocalUrl || song.lead_vocal_url).trim();
+  if (isPlayableAudioUrl(song.instrumentalUrl || song.instrumental_url)) urlsObj.instrumental = (song.instrumentalUrl || song.instrumental_url).trim();
 
-  const audio =
-    song.audioFile ||
-    song.audio_file ||
-    song.audioUrl ||
-    song.audio_url ||
-    song.url ||
-    urlsObj.full ||
-    urlsObj.main ||
-    urlsObj.master ||
-    urlsObj.lead ||
-    urlsObj.soprano ||
-    urlsObj.tenor ||
-    urlsObj.alto ||
-    (Object.values(urlsObj).find((v: any) => typeof v === 'string' && v.trim().length > 0) as string) ||
-    '';
+  // Scrub corrupted non-URL values (e.g. "unheard", "heard", "zone-001") from non-metadata keys
+  for (const [k, v] of Object.entries(urlsObj)) {
+    if (!k.startsWith('_') && !isPlayableAudioUrl(v)) {
+      delete urlsObj[k];
+    }
+  }
 
-  if (audio && !urlsObj.full) {
+  const orderedCandidates = [
+    song.audioFile,
+    song.audio_file,
+    song.audioUrl,
+    song.audio_url,
+    song.url,
+    urlsObj.full,
+    urlsObj.main,
+    urlsObj.master,
+    urlsObj.lead,
+    urlsObj.soprano,
+    urlsObj.tenor,
+    urlsObj.alto,
+    ...Object.entries(urlsObj)
+      .filter(([k]) => !k.startsWith('_'))
+      .map(([, v]) => v),
+  ];
+
+  const firstValid = orderedCandidates.find(isPlayableAudioUrl);
+  const audio = firstValid ? firstValid.trim() : '';
+
+  if (audio && !isPlayableAudioUrl(urlsObj.full)) {
     urlsObj.full = audio;
   }
 

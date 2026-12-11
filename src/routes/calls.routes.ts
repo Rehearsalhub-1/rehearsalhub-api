@@ -234,6 +234,8 @@ router.post('/', requireAuth, async (req: Request, res: Response) => {
       sendExpoPushToUsers(pushTargets, {
         title: shaped.isGroup ? `${shaped.receiverName}: Incoming Call` : `Incoming ${type === 'video' ? 'Video' : 'Voice'} Call`,
         body: `${shaped.callerName} is calling you...`,
+        priority: 'high',
+        channelId: 'incoming_calls',
         data: {
           screen: 'IncomingCall',
           type: 'call',

@@ -104,3 +104,40 @@ test('resolveAudio and shapeSong extract stems, conductorDocUrl, and customParts
   assert.equal(shaped.coordinatorComment, 'Watch modulation at bridge');
 });
 
+test('resolveAudio ignores internal metadata flags like unheard or zone-001 as audio URLs', () => {
+  const songWithCorruptedFull = {
+    id: 'song-unheard-1',
+    title: 'Feel It Everywhere',
+    audioFile: 'unheard',
+    audioUrls: {
+      full: 'unheard',
+      _preLiveStatus: 'unheard',
+      _liveZoneId: 'zone-001',
+      _categories: ['New Christmas songs'],
+      _conductorDocUrl: 'https://docs.google.com/document/d/xyz/edit',
+    },
+    status: 'unheard',
+  };
+
+  const resolved = resolveAudio(songWithCorruptedFull);
+  assert.equal(resolved.audioUrl, '');
+  assert.equal(resolved.audioUrls.full, undefined);
+  assert.equal((resolved.audioUrls as any)._conductorDocUrl, 'https://docs.google.com/document/d/xyz/edit');
+
+  const shaped = shapeSong(songWithCorruptedFull);
+  assert.equal(shaped.audioFile, '');
+  assert.equal(shaped.audioUrl, '');
+  assert.equal(shaped.conductorDocUrl, 'https://docs.google.com/document/d/xyz/edit');
+
+  const songWithOnlyMetaKeys = {
+    id: 'song-no-audio',
+    title: 'In Your Image',
+    audioFile: null,
+    audioUrls: {
+      _preLiveStatus: 'unheard',
+      _liveZoneId: 'zone-001',
+    },
+  };
+  assert.equal(resolveAudio(songWithOnlyMetaKeys).audioUrl, '');
+});
+

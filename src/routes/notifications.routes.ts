@@ -1,25 +1,52 @@
 import { Router, Request, Response } from 'express';
-import crypto from 'crypto';
 import prisma from '../lib/prisma';
 import { requireAuth, requireTenantAdmin } from '../auth/auth.middleware';
-import { broadcast } from '../ws/wsServer';
+import { broadcast, broadcastToUsers } from '../ws/wsServer';
 
 const router = Router();
+const ACTIVE_STATUSES = ['ACTIVE', 'active'];
 
-function shapeNotification(n: any, isRead = false) {
+function resolveSenderName(sender: any, fallback = 'System'): string {
+  if (!sender) return fallback;
+  const full = [sender.firstName || sender.first_name, sender.lastName || sender.last_name]
+    .filter(Boolean)
+    .join(' ')
+    .trim();
+  return full || sender.name || sender.email || fallback;
+}
+
+export function shapeNotification(n: any, isRead = false, senderNameOverride?: string) {
+  const senderName =
+    senderNameOverride ||
+    (n.sender ? resolveSenderName(n.sender, 'Admin') : null) ||
+    n.senderName ||
+    n.sender_name ||
+    'System';
+  const createdAt = n.createdAt || n.created_at || new Date().toISOString();
+  const actionUrl = n.actionUrl || n.action_url || null;
+  const orgId = n.organizationId || n.zoneId || null;
+
   return {
     id: n.id,
     title: n.title,
-    message: n.body,
-    body: n.body,
+    message: n.body ?? n.message ?? '',
+    body: n.body ?? n.message ?? '',
     type: n.type || 'info',
     category: n.category || 'general',
     priority: n.priority || 'normal',
-    actionUrl: n.actionUrl || null,
-    organizationId: n.organizationId || null,
+    actionUrl,
+    action_url: actionUrl,
+    organizationId: orgId,
+    zoneId: orgId,
     senderId: n.senderId || null,
-    isRead,
-    createdAt: n.createdAt,
+    sender_id: n.senderId || null,
+    senderName,
+    sender_name: senderName,
+    isRead: Boolean(isRead),
+    is_read: Boolean(isRead),
+    read: Boolean(isRead),
+    createdAt,
+    created_at: createdAt,
   };
 }
 
@@ -30,39 +57,63 @@ router.get('/', requireAuth, async (req: Request, res: Response) => {
     const userId = auth.userId as string;
     const effectiveOrgId = req.tenant?.effectiveZoneId || auth.zoneId || 'zone-001';
 
-    // 1. Fetch direct deliveries for this user (exclude notifications sent by oneself)
+    // Load user's dismissed notification IDs (persisted in profile_meta without schema changes)
+    const metaRow = await prisma.setting
+      .findUnique({ where: { key: `profile_meta_${userId}` } })
+      .catch(() => null);
+    const dismissedSet = new Set<string>(
+      Array.isArray((metaRow?.value as any)?.dismissedNotificationIds)
+        ? (metaRow?.value as any).dismissedNotificationIds.map(String)
+        : []
+    );
+
+    const notSelfSenderFilter = {
+      OR: [{ senderId: null }, { senderId: { not: userId } }],
+    };
+
+    // 1. Fetch direct deliveries for this user (exclude notifications sent by oneself,
+    // while keeping system notifications where senderId IS NULL)
     const directDeliveries = await prisma.notificationDelivery.findMany({
       where: {
         userId,
+        notification: notSelfSenderFilter,
+      },
+      include: {
         notification: {
-          senderId: { not: userId },
+          include: {
+            sender: { select: { firstName: true, lastName: true, email: true } },
+          },
         },
       },
-      include: { notification: true },
       orderBy: { createdAt: 'desc' },
-      take: 50,
+      take: 60,
     });
 
     const directNotifIds = new Set(directDeliveries.map((d) => d.notificationId));
 
     // 2. Fetch organization broadcasts (global 'zone-001' or tenant-specific)
-    // Exclude notifications that were targeted directly to specific individuals (deliveries is not empty)
+    // Exclude notifications targeted directly to specific individuals (deliveries is not empty)
     // and exclude notifications initiated by oneself or belonging to chat/call signaling
     const EXCLUDED_BROADCAST_CATEGORIES = ['call', 'call_ring', 'call_end', 'call_reject', 'chat', 'message'];
 
     const broadcasts = await prisma.notification.findMany({
       where: {
-        OR: [
-          { organizationId: effectiveOrgId },
-          { organizationId: 'zone-001' },
-          { organizationId: null },
+        AND: [
+          {
+            OR: [
+              { organizationId: effectiveOrgId },
+              { organizationId: 'zone-001' },
+              { organizationId: null },
+            ],
+          },
+          notSelfSenderFilter,
+          { category: { notIn: EXCLUDED_BROADCAST_CATEGORIES } },
+          ...(directNotifIds.size > 0 ? [{ id: { notIn: Array.from(directNotifIds) } }] : []),
+          { deliveries: { none: {} } },
         ],
-        senderId: { not: userId },
-        category: { notIn: EXCLUDED_BROADCAST_CATEGORIES },
-        id: { notIn: Array.from(directNotifIds) },
-        deliveries: {
-          none: {},
-        },
+      },
+      include: {
+        sender: { select: { firstName: true, lastName: true, email: true } },
       },
       orderBy: { createdAt: 'desc' },
       take: 50,
@@ -70,19 +121,18 @@ router.get('/', requireAuth, async (req: Request, res: Response) => {
 
     const result: any[] = [];
 
-    // Add direct deliveries
     for (const d of directDeliveries) {
-      if (d.notification) {
+      if (d.notification && !dismissedSet.has(d.notification.id)) {
         result.push(shapeNotification(d.notification, d.isRead));
       }
     }
 
-    // Add broadcasts
     for (const b of broadcasts) {
-      result.push(shapeNotification(b, false));
+      if (!dismissedSet.has(b.id)) {
+        result.push(shapeNotification(b, false));
+      }
     }
 
-    // Sort by createdAt descending
     result.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
     res.json({ success: true, count: result.length, data: result });
@@ -95,7 +145,16 @@ router.get('/', requireAuth, async (req: Request, res: Response) => {
 /** Helper to dispatch Expo push notifications to a set of user IDs */
 export async function sendExpoPushToUsers(
   userIds: string[],
-  payload: { title: string; body: string; data?: Record<string, any> }
+  payload: {
+    title: string;
+    body: string;
+    data?: Record<string, any>;
+    priority?: 'default' | 'normal' | 'high';
+    channelId?: string;
+    collapseId?: string;
+    tag?: string;
+    sound?: 'default' | null;
+  }
 ) {
   if (!userIds.length) return;
   try {
@@ -105,32 +164,58 @@ export async function sendExpoPushToUsers(
     });
 
     const pushMessages: any[] = [];
+    const seenTokens = new Set<string>();
     for (const s of settings) {
       const val: any = s.value;
       const token = val?.expoPushToken || val?.expo_push_token;
-      if (token && typeof token === 'string' && token.startsWith('ExponentPushToken')) {
-        pushMessages.push({
+      if (token && typeof token === 'string' && token.startsWith('ExponentPushToken') && !seenTokens.has(token)) {
+        seenTokens.add(token);
+        const msg: Record<string, any> = {
           to: token,
-          sound: 'default',
+          sound: payload.sound === undefined ? 'default' : payload.sound,
           title: payload.title || 'Loveworld Singers Notification',
           body: payload.body || '',
           data: payload.data || {},
-        });
+        };
+        if (payload.priority) msg.priority = payload.priority;
+        if (payload.channelId) msg.channelId = payload.channelId;
+        if (payload.collapseId) msg.collapseId = payload.collapseId;
+        if (payload.tag) msg.tag = payload.tag;
+        pushMessages.push(msg);
       }
     }
 
     if (pushMessages.length > 0) {
       for (let i = 0; i < pushMessages.length; i += 100) {
         const chunk = pushMessages.slice(i, i + 100);
-        await fetch('https://exp.host/--/api/v2/push/send', {
-          method: 'POST',
-          headers: {
-            'Accept': 'application/json',
-            'Accept-encoding': 'gzip, deflate',
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify(chunk),
-        }).catch((err) => console.warn('[ExpoPush] Dispatch chunk failed:', err));
+        try {
+          const resp = await fetch('https://exp.host/--/api/v2/push/send', {
+            method: 'POST',
+            headers: {
+              Accept: 'application/json',
+              'Accept-encoding': 'gzip, deflate',
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(chunk),
+          });
+          if (!resp.ok) {
+            const errText = await resp.text().catch(() => '');
+            console.warn(`[ExpoPush] HTTP ${resp.status}: ${errText.slice(0, 300)}`);
+          } else {
+            const json: any = await resp.json().catch(() => null);
+            if (Array.isArray(json?.data)) {
+              const failed = json.data.filter((t: any) => t?.status === 'error');
+              if (failed.length > 0) {
+                console.warn(
+                  `[ExpoPush] ${failed.length}/${chunk.length} push ticket(s) failed:`,
+                  failed.slice(0, 3).map((f: any) => f.message || f.details?.error)
+                );
+              }
+            }
+          }
+        } catch (err) {
+          console.warn('[ExpoPush] Dispatch chunk failed:', err);
+        }
       }
     }
   } catch (pushErr) {
@@ -151,36 +236,130 @@ const handleCreateNotification = async (req: Request, res: Response) => {
       priority = 'normal',
       actionUrl,
       targetUserId,
+      userId: bodyUserId,
+      targetEmail,
+      email: bodyEmail,
       targetOrgId,
+      zoneId: bodyZoneId,
       targetChurchId,
+      churchId: bodyChurchId,
+      subGroupId: bodySubGroupId,
       groupId,
       targetAudience,
+      target_audience,
     } = req.body;
+
     const text = (body || message || title || '').trim();
     if (!text) {
       return res.status(400).json({ success: false, error: 'Notification message is required' });
     }
 
-    const notifId = `notif_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const effectiveAudience = targetAudience || target_audience;
+    const resolvedEmail = (targetEmail || bodyEmail || '').trim().toLowerCase();
+    let resolvedTargetUserId: string | null = targetUserId || bodyUserId || null;
+
+    if (!resolvedTargetUserId && (effectiveAudience === 'individual' || resolvedEmail)) {
+      if (!resolvedEmail) {
+        return res.status(400).json({ success: false, error: 'Recipient email or user ID is required' });
+      }
+      const matchedUser = await prisma.user.findFirst({
+        where: { email: { equals: resolvedEmail, mode: 'insensitive' } },
+        select: { id: true },
+      });
+      if (!matchedUser) {
+        return res.status(404).json({ success: false, error: `No singer found with email "${resolvedEmail}".` });
+      }
+      resolvedTargetUserId = matchedUser.id;
+    }
+
     const resolvedChurchId =
       targetChurchId ||
+      bodyChurchId ||
+      bodySubGroupId ||
       groupId ||
-      (targetAudience === 'church' ? targetOrgId : undefined);
+      (effectiveAudience === 'church' ? targetOrgId : undefined) ||
+      null;
 
-    const reqOrgId = (!resolvedChurchId && targetOrgId) ? targetOrgId : (req.tenant?.effectiveZoneId || auth.zoneId || 'zone-001');
+    const candidateOrgId =
+      (!resolvedChurchId && (targetOrgId || bodyZoneId))
+        ? (targetOrgId || bodyZoneId)
+        : (req.tenant?.effectiveZoneId || auth.zoneId || 'zone-001');
 
     // Validate foreign keys to avoid P2003 constraint violations
     let validOrgId: string | null = null;
-    if (reqOrgId && reqOrgId !== 'global' && reqOrgId !== 'all') {
-      const org = await prisma.organization.findUnique({ where: { id: reqOrgId }, select: { id: true } });
+    if (candidateOrgId && candidateOrgId !== 'global' && candidateOrgId !== 'all') {
+      const org = await prisma.organization.findUnique({ where: { id: candidateOrgId }, select: { id: true } });
       if (org) validOrgId = org.id;
     }
 
     let validSenderId: string | null = null;
+    let senderName = 'Admin';
     const sId = auth.userId || auth.id;
     if (sId) {
-      const sUser = await prisma.user.findUnique({ where: { id: sId }, select: { id: true } });
-      if (sUser) validSenderId = sUser.id;
+      const sUser = await prisma.user.findUnique({
+        where: { id: sId },
+        select: { id: true, firstName: true, lastName: true, email: true },
+      });
+      if (sUser) {
+        validSenderId = sUser.id;
+        senderName = resolveSenderName(sUser, 'Admin');
+      }
+    }
+
+    const notifId = `notif_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    let recipientUserIds: string[] = [];
+    let scopeChannel: string | null = null;
+
+    if (resolvedTargetUserId) {
+      const targetUser = await prisma.user.findUnique({ where: { id: resolvedTargetUserId }, select: { id: true } });
+      if (!targetUser) {
+        return res.status(404).json({ success: false, error: 'Recipient user not found' });
+      }
+      recipientUserIds = [targetUser.id];
+    } else if (resolvedChurchId) {
+      const churchMembers = await prisma.membership.findMany({
+        where: {
+          groupId: resolvedChurchId,
+          status: { in: ACTIVE_STATUSES },
+        },
+        select: { userId: true },
+      });
+      recipientUserIds = Array.from(new Set(churchMembers.map((m) => m.userId)));
+      scopeChannel = `church_${resolvedChurchId}`;
+    } else if (validOrgId && effectiveAudience !== 'all' && candidateOrgId !== 'global' && candidateOrgId !== 'all') {
+      const zoneMembers = await prisma.membership.findMany({
+        where: {
+          organizationId: validOrgId,
+          status: { in: ACTIVE_STATUSES },
+        },
+        select: { userId: true },
+      });
+      recipientUserIds = Array.from(new Set(zoneMembers.map((m) => m.userId)));
+      scopeChannel = validOrgId;
+    } else {
+      // Global / HQ all-singers broadcast
+      const allMembers = await prisma.membership.findMany({
+        where: { status: { in: ACTIVE_STATUSES } },
+        select: { userId: true },
+        distinct: ['userId'],
+      });
+      recipientUserIds = allMembers.map((m) => m.userId);
+      scopeChannel = validOrgId || 'global';
+    }
+
+    // Exclude sender from recipients so they don't receive their own broadcast
+    if (!resolvedTargetUserId && sId) {
+      recipientUserIds = recipientUserIds.filter((uid) => uid && uid !== sId);
+    }
+
+    // Verify recipient user IDs exist in prisma.user to prevent FK constraint violations
+    let validRecipientIds: string[] = [];
+    if (recipientUserIds.length > 0) {
+      const existingUsers = await prisma.user.findMany({
+        where: { id: { in: recipientUserIds } },
+        select: { id: true },
+      });
+      validRecipientIds = existingUsers.map((u) => u.id);
     }
 
     const notif = await prisma.notification.create({
@@ -197,114 +376,46 @@ const handleCreateNotification = async (req: Request, res: Response) => {
       },
     });
 
-    let recipientUserIds: string[] = [];
-
-    // If targeted to a specific user, create a delivery record
-    if (targetUserId) {
-      const targetUser = await prisma.user.findUnique({ where: { id: targetUserId }, select: { id: true } });
-      if (targetUser) {
-        recipientUserIds = [targetUserId];
-        try {
-          await prisma.notificationDelivery.create({
-            data: {
-              id: `del_${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${targetUserId}`,
-              notificationId: notifId,
-              userId: targetUserId,
-              isRead: false,
-            },
-          });
-        } catch (delErr) {
-          console.warn('[notifications:createDelivery]', delErr);
-        }
-        broadcast('notifications', targetUserId, shapeNotification(notif, false));
-      }
-    } else if (resolvedChurchId) {
-      // Find members of this church group
-      const churchMembers = await prisma.membership.findMany({
-        where: { groupId: resolvedChurchId },
-        select: { userId: true },
-      });
-      recipientUserIds = churchMembers.map((m) => m.userId);
-      broadcast('notifications', `church_${resolvedChurchId}`, shapeNotification(notif, false));
-      if (recipientUserIds.length > 0) {
-        try {
-          await prisma.notificationDelivery.createMany({
-            data: recipientUserIds.map((uid) => ({
-              id: `del_${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${uid}`,
-              notificationId: notifId,
-              userId: uid,
-              isRead: false,
-            })),
-            skipDuplicates: true,
-          });
-        } catch (delErr) {
-          console.warn('[notifications:createChurchDeliveries]', delErr);
-        }
-      }
-    } else if (targetOrgId && targetOrgId !== 'global' && targetOrgId !== 'all') {
-      // Zone-scoped broadcast
-      const zoneMembers = await prisma.membership.findMany({
-        where: { organizationId: targetOrgId },
-        select: { userId: true },
-      });
-      recipientUserIds = zoneMembers.map((m) => m.userId);
-      broadcast('notifications', targetOrgId, shapeNotification(notif, false));
-    } else {
-      // Global broadcast
-      const allMembers = await prisma.membership.findMany({
-        select: { userId: true },
-        distinct: ['userId'],
-      });
-      recipientUserIds = allMembers.map((m) => m.userId);
-      broadcast('notifications', validOrgId || 'global', shapeNotification(notif, false));
-    }
-
-    // Exclude sender from recipients so they don't receive their own notification
-    if (!targetUserId && sId) {
-      recipientUserIds = recipientUserIds.filter((uid) => uid && uid !== sId);
-    }
-
-    // Verify recipient user IDs exist in prisma.user to prevent FK constraint violations
-    if (recipientUserIds.length > 0 && !targetUserId) {
-      const existingUsers = await prisma.user.findMany({
-        where: { id: { in: recipientUserIds } },
-        select: { id: true },
-      });
-      const validSet = new Set(existingUsers.map((u) => u.id));
-      const validRecipientIds = recipientUserIds.filter((uid) => validSet.has(uid));
-
-      if (validRecipientIds.length > 0) {
-        try {
-          await prisma.notificationDelivery.createMany({
-            data: validRecipientIds.map((uid) => ({
-              id: `del_${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${uid}`,
-              notificationId: notifId,
-              userId: uid,
-              isRead: false,
-            })),
-            skipDuplicates: true,
-          });
-        } catch (delErr) {
-          console.warn('[notifications:createManyDeliveries]', delErr);
-        }
+    if (validRecipientIds.length > 0) {
+      try {
+        await prisma.notificationDelivery.createMany({
+          data: validRecipientIds.map((uid) => ({
+            id: `del_${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${uid}`,
+            notificationId: notifId,
+            userId: uid,
+            isRead: false,
+          })),
+          skipDuplicates: true,
+        });
+      } catch (delErr) {
+        console.warn('[notifications:createManyDeliveries]', delErr);
       }
     }
 
-    // Dispatch Expo push notification
-    if (recipientUserIds.length > 0) {
-      sendExpoPushToUsers(recipientUserIds, {
+    const shaped = shapeNotification(notif, false, senderName);
+    if (scopeChannel) {
+      broadcast('notifications', scopeChannel, shaped);
+    }
+    if (validRecipientIds.length > 0) {
+      broadcastToUsers('notifications', validRecipientIds, shaped);
+
+      sendExpoPushToUsers(validRecipientIds, {
         title: title || 'Notification',
         body: text,
+        priority: priority === 'high' ? 'high' : 'default',
+        channelId: 'default',
+        sound: 'default',
         data: {
           notificationId: notifId,
           category,
           type,
-          actionUrl,
+          actionUrl: actionUrl || null,
+          screen: 'Notifications',
         },
       }).catch((e) => console.warn('[ExpoPush:broadcast]', e));
     }
 
-    res.status(201).json({ success: true, data: shapeNotification(notif, false), recipientCount: recipientUserIds.length });
+    res.status(201).json({ success: true, data: shaped, recipientCount: validRecipientIds.length });
   } catch (err) {
     console.error('[notifications:create]', err);
     res.status(500).json({ success: false, error: 'Failed to create notification' });
@@ -321,24 +432,22 @@ router.get('/sent', requireAuth, requireTenantAdmin, async (req: Request, res: R
     const auth = res.locals.auth;
     const adminId = auth.userId || auth.id;
 
-    // Only surface genuine admin-authored announcements — exclude call/chat system noise
     const ADMIN_CATEGORIES = ['rehearsal', 'announcement', 'reminder', 'admin', 'general', 'praise_night', 'system'];
     const EXCLUDED_CATEGORIES = ['call', 'call_ring', 'call_end', 'call_reject', 'chat', 'message'];
 
     const notifs = await prisma.notification.findMany({
       where: {
         senderId: adminId,
-        // Must be a recognised admin category and not a call/chat signal
         category: {
           in: ADMIN_CATEGORIES,
           notIn: EXCLUDED_CATEGORIES,
         },
-        // Exclude silent system pushes that have no title
         title: { not: '' },
       },
       orderBy: { createdAt: 'desc' },
       take: 100,
       include: {
+        sender: { select: { firstName: true, lastName: true, email: true } },
         deliveries: {
           select: { id: true, userId: true, isRead: true },
         },
@@ -368,14 +477,20 @@ router.post('/send', requireAuth, async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, error: 'recipientIds are required' });
     }
 
+    const nowIso = new Date().toISOString();
+
     // 1. Broadcast real-time websocket event to each recipient
     for (const uid of userIds) {
       broadcast('notifications', uid, {
         id: `notif_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         title,
         body,
+        message: body,
         data,
-        createdAt: new Date().toISOString(),
+        isRead: false,
+        is_read: false,
+        createdAt: nowIso,
+        created_at: nowIso,
       });
       if (data?.type === 'call' || data?.screen === 'Call' || data?.callId) {
         broadcast('calls', uid, {
@@ -392,7 +507,7 @@ router.post('/send', requireAuth, async (req: Request, res: Response) => {
       }
     }
 
-    // 2. Fetch Expo push tokens from settings table and dispatch to Expo Push API
+    // 2. Fetch Expo push tokens from settings table and dispatch to Expo Push API (chunked by 100)
     try {
       const metaKeys = userIds.map((id) => `profile_meta_${id}`);
       const settings = await prisma.setting.findMany({
@@ -401,13 +516,13 @@ router.post('/send', requireAuth, async (req: Request, res: Response) => {
 
       const isCallPush = !!(data?.callId || data?.type === 'call' || data?.screen === 'Call');
       const pushMessages: any[] = [];
+      const seenTokens = new Set<string>();
       for (const s of settings) {
         const val: any = s.value;
         const token = val?.expoPushToken || val?.expo_push_token;
-        if (token && typeof token === 'string' && token.startsWith('ExponentPushToken')) {
+        if (token && typeof token === 'string' && token.startsWith('ExponentPushToken') && !seenTokens.has(token)) {
+          seenTokens.add(token);
           if (isCallPush) {
-            // High-priority call push — wakes the app even when killed so Notifee
-            // can show the full-screen incoming call UI on Android and CallKit on iOS.
             pushMessages.push({
               to: token,
               sound: 'default',
@@ -417,7 +532,6 @@ router.post('/send', requireAuth, async (req: Request, res: Response) => {
               channelId: 'incoming_calls',
               categoryId: 'incoming_call',
               contentAvailable: true,
-              _displayInForeground: true,
               data: {
                 ...(data || {}),
                 type: data?.type || 'call',
@@ -435,6 +549,8 @@ router.post('/send', requireAuth, async (req: Request, res: Response) => {
               sound: 'default',
               title: title || 'New Notification',
               body: body || '',
+              priority: 'default',
+              channelId: 'default',
               data: data || {},
             });
           }
@@ -442,15 +558,18 @@ router.post('/send', requireAuth, async (req: Request, res: Response) => {
       }
 
       if (pushMessages.length > 0) {
-        fetch('https://exp.host/--/api/v2/push/send', {
-          method: 'POST',
-          headers: {
-            'Accept': 'application/json',
-            'Accept-encoding': 'gzip, deflate',
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify(pushMessages),
-        }).catch((err) => console.warn('[ExpoPush] Dispatch failed:', err));
+        for (let i = 0; i < pushMessages.length; i += 100) {
+          const chunk = pushMessages.slice(i, i + 100);
+          fetch('https://exp.host/--/api/v2/push/send', {
+            method: 'POST',
+            headers: {
+              Accept: 'application/json',
+              'Accept-encoding': 'gzip, deflate',
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(chunk),
+          }).catch((err) => console.warn('[ExpoPush] Dispatch failed:', err));
+        }
       }
     } catch (pushErr) {
       console.warn('[notifications:send:expo]', pushErr);
@@ -460,41 +579,41 @@ router.post('/send', requireAuth, async (req: Request, res: Response) => {
     const isCallSignaling = data?.type === 'call_ring' || data?.type === 'call_end' || data?.type === 'call_reject';
     if (!isCallSignaling) {
       try {
-        const notifId = `notif_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-        const category = data?.category || (data?.type === 'call' ? 'call' : (data?.chatId ? 'chat' : 'general'));
-        const actionUrl = data?.actionUrl || (data?.chatId ? `chat/${data.chatId}` : null);
-
-        await prisma.notification.create({
-          data: {
-            id: notifId,
-            title: title || 'New Notification',
-            body: body || '',
-            type: data?.type || (category === 'chat' ? 'info' : 'info'),
-            category,
-            actionUrl,
-            organizationId: req.tenant?.effectiveZoneId || 'zone-001',
-            senderId: auth.userId,
-          },
-        });
-
         const recipientUids = userIds.filter((uid) => uid && uid !== auth.userId);
         if (recipientUids.length > 0) {
           const existingUsers = await prisma.user.findMany({
             where: { id: { in: recipientUids } },
             select: { id: true },
           });
-          const validSet = new Set(existingUsers.map((u) => u.id));
-          for (const uid of recipientUids) {
-            if (validSet.has(uid)) {
-              await prisma.notificationDelivery.create({
-                data: {
-                  id: `del_${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${uid}`,
-                  notificationId: notifId,
-                  userId: uid,
-                  isRead: false,
-                },
-              }).catch(() => {});
-            }
+          const validIds = existingUsers.map((u) => u.id);
+
+          if (validIds.length > 0) {
+            const notifId = `notif_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+            const category = data?.category || (data?.type === 'call' ? 'call' : (data?.chatId ? 'chat' : 'general'));
+            const actionUrl = data?.actionUrl || (data?.chatId ? `chat/${data.chatId}` : null);
+
+            await prisma.notification.create({
+              data: {
+                id: notifId,
+                title: title || 'New Notification',
+                body: body || '',
+                type: data?.type || 'info',
+                category,
+                actionUrl,
+                organizationId: req.tenant?.effectiveZoneId || 'zone-001',
+                senderId: auth.userId,
+              },
+            });
+
+            await prisma.notificationDelivery.createMany({
+              data: validIds.map((uid) => ({
+                id: `del_${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${uid}`,
+                notificationId: notifId,
+                userId: uid,
+                isRead: false,
+              })),
+              skipDuplicates: true,
+            }).catch(() => {});
           }
         }
       } catch (dbErr) {
@@ -538,29 +657,32 @@ const markAllRead = async (req: Request, res: Response) => {
     const userId = auth.userId as string;
     const effectiveOrgId = (req as any).tenant?.effectiveZoneId || auth.zoneId || 'zone-001';
 
-    // 1. Mark all existing deliveries as read
     await prisma.notificationDelivery.updateMany({
       where: { userId },
       data: { isRead: true, readAt: new Date() },
     });
 
-    // 2. Also ensure broadcasts without delivery records yet are marked read for this user
     try {
       const existingDeliveries = await prisma.notificationDelivery.findMany({
         where: { userId },
         select: { notificationId: true },
       });
-      const deliveredIds = new Set(existingDeliveries.map(d => d.notificationId));
+      const deliveredIds = new Set(existingDeliveries.map((d) => d.notificationId));
 
       const unrecordedBroadcasts = await prisma.notification.findMany({
         where: {
-          OR: [
-            { organizationId: effectiveOrgId },
-            { organizationId: 'zone-001' },
-            { organizationId: null },
+          AND: [
+            {
+              OR: [
+                { organizationId: effectiveOrgId },
+                { organizationId: 'zone-001' },
+                { organizationId: null },
+              ],
+            },
+            { OR: [{ senderId: null }, { senderId: { not: userId } }] },
+            ...(deliveredIds.size > 0 ? [{ id: { notIn: Array.from(deliveredIds) } }] : []),
+            { deliveries: { none: {} } },
           ],
-          senderId: { not: userId },
-          id: { notIn: Array.from(deliveredIds) },
         },
         select: { id: true },
         take: 100,
@@ -568,7 +690,7 @@ const markAllRead = async (req: Request, res: Response) => {
 
       if (unrecordedBroadcasts.length > 0) {
         await prisma.notificationDelivery.createMany({
-          data: unrecordedBroadcasts.map(b => ({
+          data: unrecordedBroadcasts.map((b) => ({
             notificationId: b.id,
             userId,
             isRead: true,
@@ -600,7 +722,13 @@ router.patch('/:id', requireAuth, async (req: Request, res: Response) => {
     }
 
     const userId = res.locals.auth.userId as string;
-    const isRead = req.body.is_read !== undefined ? Boolean(req.body.is_read) : true;
+    const rawRead =
+      req.body.is_read !== undefined
+        ? req.body.is_read
+        : req.body.isRead !== undefined
+          ? req.body.isRead
+          : req.body.read;
+    const isRead = rawRead !== undefined ? Boolean(rawRead) : true;
 
     await prisma.notificationDelivery.upsert({
       where: { notificationId_userId: { notificationId: notifId, userId } },
@@ -619,20 +747,43 @@ router.patch('/:id', requireAuth, async (req: Request, res: Response) => {
 router.delete('/:id', requireAuth, async (req: Request, res: Response) => {
   try {
     const userId = res.locals.auth.userId as string;
-    const isHqAdmin = res.locals.auth?.role === 'hq_admin' || res.locals.auth?.role === 'admin';
+    const role = String(res.locals.auth?.role || '').toLowerCase();
+    const isHqAdmin = role === 'hq_admin' || role === 'admin' || role === 'super_admin' || role === 'boss';
     const { id } = req.params;
 
-    if (isHqAdmin && req.query.permanent === 'true') {
+    const existing = await prisma.notification.findUnique({
+      where: { id },
+      select: { id: true, senderId: true },
+    });
+
+    // Permanent delete when an admin deletes their own sent announcement (or HQ admin requests permanent delete)
+    if (existing && (existing.senderId === userId || (isHqAdmin && req.query.permanent === 'true'))) {
       await prisma.notification.deleteMany({ where: { id } });
       return res.json({ success: true, message: 'Notification deleted permanently' });
     }
 
-    // Dismiss for user via Delivery marked read
+    // Dismiss for user: mark delivery read AND record in profile_meta so it stays hidden on refresh
     await prisma.notificationDelivery.upsert({
       where: { notificationId_userId: { notificationId: id, userId } },
       create: { notificationId: id, userId, isRead: true, readAt: new Date() },
       update: { isRead: true, readAt: new Date() },
-    });
+    }).catch(() => {});
+
+    const metaKey = `profile_meta_${userId}`;
+    const metaRow = await prisma.setting.findUnique({ where: { key: metaKey } }).catch(() => null);
+    const metaVal: Record<string, any> =
+      metaRow?.value && typeof metaRow.value === 'object' ? { ...(metaRow.value as any) } : {};
+    const prevDismissed: string[] = Array.isArray(metaVal.dismissedNotificationIds)
+      ? metaVal.dismissedNotificationIds.map(String)
+      : [];
+    if (!prevDismissed.includes(id)) {
+      metaVal.dismissedNotificationIds = [...prevDismissed, id].slice(-200);
+      await prisma.setting.upsert({
+        where: { key: metaKey },
+        create: { key: metaKey, value: metaVal },
+        update: { value: metaVal },
+      }).catch(() => {});
+    }
 
     res.json({ success: true, message: 'Notification dismissed' });
   } catch (err) {

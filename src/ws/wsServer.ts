@@ -111,6 +111,41 @@ export function broadcast(
   }
 }
 
+// ── Single-pass O(connections) fanout to a set of specific user IDs ──────────
+export function broadcastToUsers(
+  resource: string,
+  userIds: Iterable<string>,
+  data: unknown
+): void {
+  const targetSet = new Set<string>();
+  for (const uid of userIds) {
+    if (uid) targetSet.add(uid);
+  }
+  if (targetSet.size === 0) return;
+
+  const sequence = nextEventSequence++;
+  const allKey: SubscriptionKey = `${resource}:all`;
+
+  for (const [connId, subs] of subscriptions) {
+    const socket = connections.get(connId);
+    if (!socket || socket.readyState !== WebSocket.OPEN) continue;
+    if (!targetSet.has(socket.userId)) continue;
+
+    const userKey: SubscriptionKey = `${resource}:${socket.userId}`;
+    if (!subs.has(userKey) && !subs.has(allKey)) continue;
+
+    socket.send(
+      JSON.stringify({
+        type: 'event',
+        sequence,
+        resource,
+        id: socket.userId,
+        data,
+      })
+    );
+  }
+}
+
 // ── Presence Helpers ─────────────────────────────────────────────────────────
 export function getUserPresence(userId: string): UserPresence {
   return userPresenceMap.get(userId) || {

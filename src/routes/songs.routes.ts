@@ -3,7 +3,8 @@ import prisma from '../lib/prisma';
 import { requireAuth, requireTenantAdmin, optionalAuth } from '../auth/auth.middleware';
 import { canAccessAdmin } from '../auth/permissions';
 import { broadcast } from '../ws/wsServer';
-import { resolveAudio, shapeSong, formatSong, broadcastSongUpdate } from '../serializers/song.serializer';
+import { resolveAudio, isPlayableAudioUrl, shapeSong, formatSong, broadcastSongUpdate } from '../serializers/song.serializer';
+import { notifyLiveSongIfTransitioned } from '../services/liveSongPush.service';
 
 const router = Router();
 
@@ -721,14 +722,18 @@ const getSongHistoryHandler = async (req: Request, res: Response) => {
             resolvedNotes = (parsed.notes || '').trim();
           }
         } catch {}
-      } else if (h.description && h.description.includes(' â€” ')) {
-        const parts = h.description.split(' â€” ');
+      } else if (h.description && (h.description.includes(' \u2014 ') || h.description.includes(' â€” '))) {
+        const sep = h.description.includes(' \u2014 ') ? ' \u2014 ' : ' â€” ';
+        const parts = h.description.split(sep);
         resolvedTitle = parts[0].trim();
-        resolvedNotes = parts.slice(1).join(' â€” ').trim();
+        resolvedNotes = parts.slice(1).join(' \u2014 ').trim();
       }
 
-      // Audio URL: newValue is the URL for audio-type entries
-      const resolvedAudioUrl = resolvedType === 'audio' ? resolvedNewValue : null;
+      // Audio URL: newValue is the URL for audio-type entries (fallback to oldValue if newValue is empty)
+      const resolvedAudioUrl =
+        resolvedType === 'audio'
+          ? (isPlayableAudioUrl(resolvedNewValue) ? resolvedNewValue.trim() : (isPlayableAudioUrl(resolvedOldValue) ? resolvedOldValue.trim() : null))
+          : (isPlayableAudioUrl(resolvedNewValue) ? resolvedNewValue.trim() : null);
 
       const createdBy = h.user
         ? [h.user.firstName, h.user.lastName].filter(Boolean).join(' ') || h.user.email || 'Admin'
@@ -747,6 +752,7 @@ const getSongHistoryHandler = async (req: Request, res: Response) => {
         newValue: resolvedNewValue,
         audioUrl: resolvedAudioUrl,
         createdBy,
+        date: h.createdAt,
         createdAt: h.createdAt,
         created_at: h.createdAt,
       };
@@ -1184,7 +1190,12 @@ router.patch('/:id', requireAuth, async (req: Request, res: Response) => {
     if (body.bassGuitarist !== undefined || body.bass_guitarist !== undefined) data.bassGuitarist = body.bassGuitarist || body.bass_guitarist;
     if (body.solfas !== undefined || body.solfa !== undefined) data.solfas = body.solfas || body.solfa;
     if (body.audioFile !== undefined || body.audio_file !== undefined || body.audioUrl !== undefined) {
-      data.audioFile = body.audioFile || body.audio_file || body.audioUrl;
+      const candidateAudio = body.audioFile ?? body.audio_file ?? body.audioUrl;
+      if (candidateAudio === '' || candidateAudio === null) {
+        data.audioFile = null;
+      } else if (isPlayableAudioUrl(candidateAudio)) {
+        data.audioFile = candidateAudio.trim();
+      }
     }
     if (body.audioUrls !== undefined || body.audio_urls !== undefined) data.audioUrls = body.audioUrls || body.audio_urls;
     if (body.customParts !== undefined) {
@@ -1374,7 +1385,17 @@ router.patch('/:id', requireAuth, async (req: Request, res: Response) => {
       null;
 
     const formatted = formatSong(updated);
-    broadcastSongUpdate(songId, formatted, updated.status === 'live' && updated.isActive !== false, effectiveZoneId, effectiveChurchId);
+    const wasLiveBeforeUpdate = existing.status === 'live' && existing.isActive !== false;
+    const isNowLive = updated.status === 'live' && updated.isActive !== false;
+    broadcastSongUpdate(songId, formatted, isNowLive, effectiveZoneId, effectiveChurchId);
+    notifyLiveSongIfTransitioned({
+      song: formatted,
+      wasLive: wasLiveBeforeUpdate,
+      isNowLive,
+      zoneId: effectiveZoneId,
+      churchId: effectiveChurchId,
+      triggeredByUserId: res.locals.auth?.userId || null,
+    });
     res.json({ success: true, message: 'Song updated', data: formatted });
   } catch (err) {
     console.error('[songs:PATCH]', err);
@@ -1465,8 +1486,18 @@ const updateSongStatusHandler = async (req: Request, res: Response) => {
     });
 
     const formatted = formatSong(updated);
-    broadcastSongUpdate(songId, formatted, isGoingLive, effectiveZoneId, effectiveChurchId);
+    const wasLive = existing.status === 'live' && existing.isActive !== false;
+    const isNowLive = updated.status === 'live' && updated.isActive !== false;
+    broadcastSongUpdate(songId, formatted, isNowLive, effectiveZoneId, effectiveChurchId);
     broadcast('song_status', songId, { id: songId, status: updated.status });
+    notifyLiveSongIfTransitioned({
+      song: formatted,
+      wasLive,
+      isNowLive,
+      zoneId: effectiveZoneId,
+      churchId: effectiveChurchId,
+      triggeredByUserId: res.locals.auth?.userId || null,
+    });
     res.json({ success: true, message: 'Song status updated', data: formatted });
   } catch (err) {
     console.error('[songs:status]', err);
@@ -1522,7 +1553,12 @@ router.patch('/praise-night/:id', requireAuth, async (req: Request, res: Respons
     if (body.bassGuitarist !== undefined || body.bass_guitarist !== undefined) data.bassGuitarist = body.bassGuitarist || body.bass_guitarist;
     if (body.solfas !== undefined || body.solfa !== undefined) data.solfas = body.solfas || body.solfa;
     if (body.audioFile !== undefined || body.audio_file !== undefined || body.audioUrl !== undefined) {
-      data.audioFile = body.audioFile || body.audio_file || body.audioUrl;
+      const candidateAudio = body.audioFile ?? body.audio_file ?? body.audioUrl;
+      if (candidateAudio === '' || candidateAudio === null) {
+        data.audioFile = null;
+      } else if (isPlayableAudioUrl(candidateAudio)) {
+        data.audioFile = candidateAudio.trim();
+      }
     }
     if (body.audioUrls !== undefined || body.audio_urls !== undefined) data.audioUrls = body.audioUrls || body.audio_urls;
     if (body.customParts !== undefined) {
@@ -1662,7 +1698,16 @@ router.patch('/praise-night/:id', requireAuth, async (req: Request, res: Respons
     });
 
     const formatted = formatSong(updated);
-    broadcastSongUpdate(songId, formatted, updated.status === 'live' && updated.isActive !== false, effectiveZoneId, effectiveChurchId);
+    const isNowLive = updated.status === 'live' && updated.isActive !== false;
+    broadcastSongUpdate(songId, formatted, isNowLive, effectiveZoneId, effectiveChurchId);
+    notifyLiveSongIfTransitioned({
+      song: formatted,
+      wasLive,
+      isNowLive,
+      zoneId: effectiveZoneId,
+      churchId: effectiveChurchId,
+      triggeredByUserId: res.locals.auth?.userId || null,
+    });
     res.json({ success: true, message: 'Song updated', data: formatted });
   } catch (err) {
     res.status(500).json({ success: false, error: 'Failed to update song' });
