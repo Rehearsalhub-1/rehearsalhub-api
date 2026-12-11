@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import prisma from '../lib/prisma';
 import { requireAuth } from '../auth/auth.middleware';
 import { broadcast } from '../ws/wsServer';
+import { notifyChatMessagePush } from '../services/chatPush.service';
 
 const router = Router();
 
@@ -262,6 +263,8 @@ function formatChat(c: any, currentUserId?: string, extraUsersMap: Record<string
     createdById: c.createdById,
     createdBy: c.createdById,
     admins: Array.from(new Set([c.createdById, ...(Array.isArray(settingsMap[c.id]?.admins) ? settingsMap[c.id].admins : (Array.isArray(c.admins) ? c.admins : []))].filter(Boolean))),
+    mutedBy: Array.isArray(settingsMap[c.id]?.mutedBy) ? settingsMap[c.id].mutedBy : [],
+    isMuted: Boolean(currentUserId && Array.isArray(settingsMap[c.id]?.mutedBy) && settingsMap[c.id].mutedBy.includes(currentUserId)),
     participants,
     participantDetails: details,
     lastMessage: lastMsg ? {
@@ -326,10 +329,10 @@ router.get('/', requireAuth, async (req: Request, res: Response) => {
       extraUsers.forEach((u) => { extraUsersMap[u.id] = u; });
     }
 
-    // Query group chat settings to attach configured admins
-    const groupChatKeys = chatRows.filter(c => c.type === 'group' || c.id.startsWith('group_')).map(c => `chat_settings_${c.id}`);
-    const settingsList = groupChatKeys.length > 0 ? await prisma.setting.findMany({
-      where: { key: { in: groupChatKeys } }
+    // Query chat settings for all chats (admins + per-user mutedBy)
+    const chatSettingsKeys = chatRows.map(c => `chat_settings_${c.id}`);
+    const settingsList = chatSettingsKeys.length > 0 ? await prisma.setting.findMany({
+      where: { key: { in: chatSettingsKeys } }
     }).catch(() => []) : [];
     const settingsMap: Record<string, any> = {};
     settingsList.forEach((s: any) => {
@@ -418,7 +421,7 @@ router.get('/:chatId', requireAuth, async (req: Request, res: Response) => {
     if (userAcceptRow) acceptedMap[`${userId}_${chatId}`] = true;
     if (globalAcceptRow) acceptedMap[chatId] = true;
 
-    const formatted = formatChat(chat, userId, {}, {}, acceptedMap);
+    const formatted = formatChat(chat, userId, {}, { [chatId]: settingsVal }, acceptedMap);
     const savedAdmins = Array.isArray(settingsVal?.admins) ? settingsVal.admins : [];
     formatted.admins = Array.from(new Set([chat.createdById, ...savedAdmins].filter(Boolean)));
 
@@ -728,6 +731,14 @@ router.post('/:chatId/messages', requireAuth, async (req: Request, res: Response
     chat.participants.forEach((p) => {
       broadcast('chats', p.userId, { type: 'chat_updated', chatId, lastMessage: formatted });
     });
+
+    // Fire-and-forget WhatsApp-style push to non-muted, non-blocked chat participants
+    notifyChatMessagePush({
+      chat,
+      formattedMessage: formatted,
+      rawBody: req.body,
+    });
+
     res.status(201).json({ success: true, data: formatted });
   } catch (err) {
     console.error('[chats:messages:send]', err);
@@ -960,7 +971,7 @@ router.patch('/:chatId', requireAuth, async (req: Request, res: Response) => {
   try {
     const { chatId } = req.params;
     const auth = res.locals.auth;
-    const { title, name, participants, memberIds, admins, block, unblock, clearFor, disappearingTimer, joinLink, joinLinkCode } = req.body;
+    const { title, name, participants, memberIds, admins, block, unblock, clearFor, disappearingTimer, joinLink, joinLinkCode, muted } = req.body;
 
     const chat = await prisma.chat.findUnique({
       where: { id: chatId },
@@ -1023,18 +1034,32 @@ router.patch('/:chatId', requireAuth, async (req: Request, res: Response) => {
       });
     }
 
-    // Handle disappearingTimer / joinLink
-    if (disappearingTimer !== undefined || joinLink !== undefined || admins !== undefined) {
+    // Handle disappearingTimer / joinLink / admins / per-user mute
+    let latestSettingsVal: Record<string, any> = {};
+    if (disappearingTimer !== undefined || joinLink !== undefined || admins !== undefined || muted !== undefined) {
       const key = `chat_settings_${chatId}`;
       const existing = await prisma.setting.findUnique({ where: { key } });
       const currentVal = (existing?.value as any) || {};
+      let nextMutedBy: string[] = Array.isArray(currentVal.mutedBy) ? [...currentVal.mutedBy.map(String)] : [];
+      if (muted !== undefined) {
+        if (Boolean(muted)) {
+          if (!nextMutedBy.includes(auth.userId)) nextMutedBy.push(auth.userId);
+        } else {
+          nextMutedBy = nextMutedBy.filter((uid) => uid !== auth.userId);
+        }
+      }
       const updatedVal = {
         ...currentVal,
         ...(disappearingTimer !== undefined ? { disappearingTimer } : {}),
         ...(joinLink !== undefined ? { joinLink, joinLinkCode } : {}),
         ...(admins !== undefined ? { admins } : {}),
+        ...(muted !== undefined ? { mutedBy: nextMutedBy } : {}),
       };
+      latestSettingsVal = updatedVal;
       await prisma.setting.upsert({ where: { key }, create: { key, value: updatedVal }, update: { value: updatedVal } });
+    } else {
+      const existing = await prisma.setting.findUnique({ where: { key: `chat_settings_${chatId}` } }).catch(() => null);
+      latestSettingsVal = (existing?.value as any) || {};
     }
 
     const updatedChat = await prisma.chat.findUnique({
@@ -1045,7 +1070,7 @@ router.patch('/:chatId', requireAuth, async (req: Request, res: Response) => {
       },
     });
 
-    const formatted = formatChat(updatedChat, auth.userId);
+    const formatted = formatChat(updatedChat, auth.userId, {}, { [chatId]: latestSettingsVal });
     broadcast('chat', chatId, formatted);
     res.json({ success: true, data: formatted });
   } catch (err: any) {

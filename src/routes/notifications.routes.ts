@@ -477,6 +477,21 @@ router.post('/send', requireAuth, async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, error: 'recipientIds are required' });
     }
 
+    const isCallPush = !!(
+      data?.callId ||
+      data?.type === 'call' ||
+      data?.screen === 'Call' ||
+      data?.screen === 'IncomingCall'
+    );
+    const isLegacyChatPush =
+      !isCallPush && (data?.type === 'chat' || data?.screen === 'ChatRoom');
+    if (isLegacyChatPush) {
+      // Server-side POST /chats/:chatId/messages now owns WhatsApp-style chat push delivery.
+      // Acknowledge legacy mobile client chat-push requests without duplicating pushes or
+      // cluttering the main Bell Notifications inbox.
+      return res.json({ success: true, count: userIds.length, deduplicated: true });
+    }
+
     const nowIso = new Date().toISOString();
 
     // 1. Broadcast real-time websocket event to each recipient
