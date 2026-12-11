@@ -9,7 +9,7 @@ export type ExtendedPrismaClient = PrismaClient & {
   zone: PrismaClient['organization'];
 };
 
-function createPrismaClient(): ExtendedPrismaClient {
+function createPrismaClient(): PrismaClient {
   const connectionString = process.env.DATABASE_URL || process.env.DATABASE_DIRECT_URL;
   if (!connectionString) {
     throw new Error('DATABASE_URL environment variable is required');
@@ -30,26 +30,33 @@ function createPrismaClient(): ExtendedPrismaClient {
   });
 
   const adapter = new PrismaPg(pool);
-  const client = new PrismaClient({
+  return new PrismaClient({
     adapter,
     log: process.env.NODE_ENV === 'development' ? ['error', 'warn'] : ['error'],
   } as any);
-
-  return new Proxy(client, {
-    get(target, prop, receiver) {
-      if (prop === 'profile') return (target as any).user;
-      if (prop === 'zone') return (target as any).organization;
-      return Reflect.get(target, prop, receiver);
-    },
-  }) as unknown as ExtendedPrismaClient;
 }
 
-// Singleton — prevent multiple instances during hot-reload
-const globalForPrisma = globalThis as unknown as { prisma?: ExtendedPrismaClient };
-export const prisma: ExtendedPrismaClient = globalForPrisma.prisma ?? createPrismaClient();
+// Lazy singleton — defers pg.Pool + PrismaClient initialization until first DB access
+// so pure unit tests importing routes/serializers/helpers don't fail without DATABASE_URL.
+const globalForPrisma = globalThis as unknown as { prismaClient?: PrismaClient };
 
-if (process.env.NODE_ENV !== 'production') {
-  globalForPrisma.prisma = prisma;
+function getPrismaClient(): PrismaClient {
+  if (!globalForPrisma.prismaClient) {
+    globalForPrisma.prismaClient = createPrismaClient();
+  }
+  return globalForPrisma.prismaClient;
 }
+
+export const prisma: ExtendedPrismaClient = new Proxy({} as ExtendedPrismaClient, {
+  get(_target, prop) {
+    if (prop === 'then' || prop === '__esModule') return undefined;
+    if (prop === Symbol.toStringTag) return 'PrismaClient';
+    const client = getPrismaClient();
+    if (prop === 'profile') return (client as any).user;
+    if (prop === 'zone') return (client as any).organization;
+    const value = Reflect.get(client, prop, client);
+    return typeof value === 'function' ? value.bind(client) : value;
+  },
+});
 
 export default prisma;
