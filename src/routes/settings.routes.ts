@@ -3,14 +3,36 @@ import { z } from 'zod';
 import prisma from '../lib/prisma';
 import { requireAuth } from '../auth/auth.middleware';
 import { canManageAllTenants, canManageTenant } from '../auth/permissions';
+import {
+  getMirroredGeofenceKeys,
+  hasDelegatedAdminScreen,
+  isHQGeofenceZone,
+  resolveEffectiveGeofence,
+} from '../services/attendanceGeofence.logic';
 
 const router = Router();
 const idSchema = z.string().min(1).max(200);
 
-function canUpdateSettingKey(key: string, role: unknown): boolean {
+function canUpdateSettingKey(key: string, role: unknown, adminScreens?: unknown): boolean {
   if (canManageAllTenants(role)) return true;
-  if (key.startsWith('geofence_') || key.startsWith('clockin_session_') || key.startsWith('master_')) {
+  if (key === 'geofence' || key.startsWith('geofence_')) {
+    return canManageTenant(role) || hasDelegatedAdminScreen(adminScreens, 'geofence');
+  }
+  if (key.startsWith('clockin_session_')) {
+    return canManageTenant(role) || hasDelegatedAdminScreen(adminScreens, 'attendance');
+  }
+  if (key.startsWith('master_')) {
     return canManageTenant(role);
+  }
+  return false;
+}
+
+function isHQGeofenceSettingKey(key: string): boolean {
+  if (key === 'geofence' || key === 'geofence_hq' || key === 'geofence_zone-001') {
+    return true;
+  }
+  if (key.startsWith('geofence_')) {
+    return isHQGeofenceZone(key.slice('geofence_'.length));
   }
   return false;
 }
@@ -20,7 +42,35 @@ router.get('/:id', requireAuth, async (req: Request, res: Response) => {
   try {
     const parsed = idSchema.safeParse(req.params.id);
     if (!parsed.success) return res.status(400).json({ success: false, error: 'Invalid id' });
-    const row = await prisma.setting.findUnique({ where: { key: parsed.data } });
+    const key = parsed.data;
+
+    if (isHQGeofenceSettingKey(key)) {
+      const requestedZone =
+        key === 'geofence' || key === 'geofence_hq'
+          ? 'zone-001'
+          : key.slice('geofence_'.length);
+      const keysToCheck = Array.from(
+        new Set([key, 'geofence_hq', 'geofence_zone-001', 'geofence'])
+      );
+      const rows = await prisma.setting.findMany({
+        where: { key: { in: keysToCheck } },
+      });
+      const resolved = resolveEffectiveGeofence({
+        orgId: requestedZone,
+        settings: rows,
+      });
+      if (!resolved) return res.json({ success: true, data: null });
+      const val = typeof resolved.value === 'object' ? (resolved.value as any) : {};
+      return res.json({
+        success: true,
+        data: {
+          id: key,
+          ...val,
+        },
+      });
+    }
+
+    const row = await prisma.setting.findUnique({ where: { key } });
     if (!row) return res.json({ success: true, data: null });
     const val = typeof row.value === 'object' ? (row.value as any) : {};
     res.json({
@@ -43,19 +93,27 @@ router.put('/:id', requireAuth, async (req: Request, res: Response) => {
     if (!parsed.success) return res.status(400).json({ success: false, error: 'Invalid id' });
 
     const key = parsed.data;
-    if (!canUpdateSettingKey(key, res.locals.auth?.role)) {
+    if (!canUpdateSettingKey(key, res.locals.auth?.role, res.locals.auth?.adminScreens)) {
       return res.status(403).json({ success: false, error: 'Forbidden: Insufficient permissions to update settings' });
     }
 
-    const bodyData = req.body || {};
+    const bodyData =
+      key === 'geofence' || key.startsWith('geofence_')
+        ? { ...(req.body || {}), updatedAt: new Date().toISOString() }
+        : req.body || {};
 
-    const updated = await prisma.setting.upsert({
-      where: { key },
-      update: { value: bodyData },
-      create: { key, value: bodyData },
-    });
+    const targetKeys = getMirroredGeofenceKeys(key);
+    let primaryUpdated: any = null;
+    for (const targetKey of targetKeys) {
+      const saved = await prisma.setting.upsert({
+        where: { key: targetKey },
+        update: { value: bodyData },
+        create: { key: targetKey, value: bodyData },
+      });
+      if (targetKey === key) primaryUpdated = saved;
+    }
 
-    res.json({ success: true, data: updated.value });
+    res.json({ success: true, data: (primaryUpdated?.value ?? bodyData) });
   } catch (err) {
     console.error('[settings/:id:put]', err);
     res.status(500).json({ success: false, error: 'Failed to update settings' });
@@ -69,23 +127,37 @@ router.patch('/:id', requireAuth, async (req: Request, res: Response) => {
     if (!parsed.success) return res.status(400).json({ success: false, error: 'Invalid id' });
 
     const key = parsed.data;
-    if (!canUpdateSettingKey(key, res.locals.auth?.role)) {
+    if (!canUpdateSettingKey(key, res.locals.auth?.role, res.locals.auth?.adminScreens)) {
       return res.status(403).json({ success: false, error: 'Forbidden: Insufficient permissions to update settings' });
     }
 
     const bodyData = req.body || {};
+    const targetKeys = getMirroredGeofenceKeys(key);
 
-    const existing = await prisma.setting.findUnique({ where: { key } });
-    const prevVal = existing && typeof existing.value === 'object' ? (existing.value as any) : {};
-    const nextVal = { ...prevVal, ...bodyData };
-
-    const updated = await prisma.setting.upsert({
-      where: { key },
-      update: { value: nextVal },
-      create: { key, value: nextVal },
+    // Read base state from requested key (or its HQ mirror if requested key didn't exist yet)
+    const existingRows = await prisma.setting.findMany({
+      where: { key: { in: targetKeys } },
     });
+    const baseRow =
+      existingRows.find((r) => r.key === key) || existingRows[0] || null;
+    const prevVal =
+      baseRow && typeof baseRow.value === 'object' ? (baseRow.value as any) : {};
+    const nextVal =
+      key === 'geofence' || key.startsWith('geofence_')
+        ? { ...prevVal, ...bodyData, updatedAt: new Date().toISOString() }
+        : { ...prevVal, ...bodyData };
 
-    res.json({ success: true, data: updated.value });
+    let primaryUpdated: any = null;
+    for (const targetKey of targetKeys) {
+      const saved = await prisma.setting.upsert({
+        where: { key: targetKey },
+        update: { value: nextVal },
+        create: { key: targetKey, value: nextVal },
+      });
+      if (targetKey === key) primaryUpdated = saved;
+    }
+
+    res.json({ success: true, data: (primaryUpdated?.value ?? nextVal) });
   } catch (err) {
     console.error('[settings/:id:patch]', err);
     res.status(500).json({ success: false, error: 'Failed to update settings' });

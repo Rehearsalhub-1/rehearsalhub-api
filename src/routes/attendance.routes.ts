@@ -2,6 +2,14 @@ import { Router, Request, Response } from 'express';
 import crypto from 'crypto';
 import prisma from '../lib/prisma';
 import { requireAuth, requireTenantAdmin } from '../auth/auth.middleware';
+import {
+  canActAsAttendanceAdmin,
+  evaluateCheckInSecurity,
+  getCandidateGeofenceKeys,
+  isHQGeofenceZone,
+  parseQrTargetUserId,
+  resolveEffectiveGeofence,
+} from '../services/attendanceGeofence.logic';
 
 const router = Router();
 
@@ -193,24 +201,16 @@ router.post('/session/toggle', requireAuth, requireTenantAdmin, async (req: Requ
   }
 });
 
-function calculateDistance(lat1: number, lon1: number, lat2: number, lon2: number): number {
-  const R = 6371e3;
-  const f1 = (lat1 * Math.PI) / 180;
-  const f2 = (lat2 * Math.PI) / 180;
-  const df = ((lat2 - lat1) * Math.PI) / 180;
-  const dl = ((lon2 - lon1) * Math.PI) / 180;
-  const a = Math.sin(df / 2) * Math.sin(df / 2) + Math.cos(f1) * Math.cos(f2) * Math.sin(dl / 2) * Math.sin(dl / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return R * c;
-}
-
 /** POST /attendance/check-in & POST /attendance */
 const handleCheckIn = async (req: Request, res: Response) => {
-  let targetUserId = req.body?.userId || res.locals.auth?.userId;
+  let targetUserId = res.locals.auth?.userId;
   try {
     const auth = res.locals.auth;
+    const callerUserId = String(auth?.userId || '').trim();
+    const callerIsAdmin = canActAsAttendanceAdmin(auth?.role, auth?.adminScreens);
     const {
       userId,
+      targetUserId: bodyTargetUserId,
       user_name,
       userName,
       programId,
@@ -219,17 +219,26 @@ const handleCheckIn = async (req: Request, res: Response) => {
       zoneId,
       churchId,
       subGroupId,
-      latitude,
-      longitude,
-      isMocked,
-      method,
-    } = req.body;
-    if (isMocked === true || req.body?.mocked === true) {
-      return res.status(403).json({
+    } = req.body || {};
+
+    // Preliminary anti-spoofing check before resolving memberships or geofences
+    const preCheck = evaluateCheckInSecurity({
+      callerUserId,
+      callerRole: auth?.role,
+      callerAdminScreens: auth?.adminScreens,
+      body: req.body || {},
+      isSessionOpen: true,
+      geofenceValue: null,
+    });
+    if (!preCheck.ok) {
+      return res.status(preCheck.status || 403).json({
         success: false,
-        error: 'Simulated location or mock GPS detected. Clock-in rejected.',
+        error: preCheck.error || 'Clock-in rejected.',
       });
     }
+
+    targetUserId = preCheck.targetUserId;
+
     let effectiveChurchId = churchId || subGroupId || req.tenant?.effectiveChurchId || auth?.churchId || null;
     let orgId = zoneId || req.tenant?.effectiveZoneId || auth?.zoneId;
     if (orgId && String(orgId).startsWith('grp_')) {
@@ -243,7 +252,7 @@ const handleCheckIn = async (req: Request, res: Response) => {
     }
     if (!orgId) {
       const userMem = await prisma.membership.findFirst({
-        where: { userId: targetUserId, status: 'ACTIVE' },
+        where: { userId: targetUserId, status: { not: 'INACTIVE' } },
         select: { organizationId: true },
       });
       orgId = userMem?.organizationId;
@@ -252,10 +261,55 @@ const handleCheckIn = async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, error: 'Zone identification is required for attendance clock-in.' });
     }
 
+    // Prevent non-admin singers from spoofing another zoneId or churchId to bypass their venue geofence
+    if (!callerIsAdmin) {
+      const jwtZoneId = auth?.zoneId ? String(auth.zoneId).trim() : '';
+      const sameZoneOrBothHQ =
+        (jwtZoneId && orgId === jwtZoneId) ||
+        (jwtZoneId && isHQGeofenceZone(jwtZoneId) && isHQGeofenceZone(orgId));
+
+      if (!sameZoneOrBothHQ) {
+        const validZoneMembership = await prisma.membership.findFirst({
+          where: {
+            userId: callerUserId,
+            organizationId: orgId,
+            status: { not: 'INACTIVE' },
+          },
+          select: { id: true },
+        });
+        if (!validZoneMembership) {
+          return res.status(403).json({
+            success: false,
+            error: 'Forbidden: You cannot clock into a zone you do not belong to.',
+          });
+        }
+      }
+
+      if (effectiveChurchId && effectiveChurchId !== auth?.churchId) {
+        const validGroupMembership = await prisma.membership.findFirst({
+          where: {
+            userId: callerUserId,
+            groupId: String(effectiveChurchId),
+            status: { not: 'INACTIVE' },
+          },
+          select: { id: true },
+        });
+        if (!validGroupMembership) {
+          effectiveChurchId = auth?.churchId || null;
+        }
+      }
+    }
+
     const manualSingerName = (typeof user_name === 'string' && user_name.trim()) || (typeof userName === 'string' && userName.trim()) || '';
+    const explicitOrQrUserId =
+      (typeof userId === 'string' && userId.trim()) ||
+      (typeof bodyTargetUserId === 'string' && bodyTargetUserId.trim()) ||
+      parseQrTargetUserId(qrCode) ||
+      '';
+
     let isUnmatchedManual = false;
-    if (!userId && manualSingerName) {
-      // Try to resolve singer by name within the organization
+    if (preCheck.allowManualNameLookup && !explicitOrQrUserId && manualSingerName) {
+      // Admin manual check-in by name: try to resolve singer within the organization
       const parts = manualSingerName.split(/\s+/);
       const first = parts[0] || '';
       const last = parts.slice(1).join(' ');
@@ -278,71 +332,49 @@ const handleCheckIn = async (req: Request, res: Response) => {
     }
 
     const now = new Date();
-    const id = (typeof req.body.id === 'string' && req.body.id.trim())
+    const id = (typeof req.body?.id === 'string' && req.body.id.trim())
       ? req.body.id.trim()
       : `att_${crypto.randomUUID()}`;
 
-    // 1. Guard: Check if clock-in session is open for this church or zone
+    // 1. Fetch rehearsal clock-in session state for this church or zone
     const sessionKey = `clockin_session_${effectiveChurchId || orgId}`;
     const sessionSetting = await prisma.setting.findUnique({ where: { key: sessionKey } });
     const sessionVal: any = sessionSetting?.value || {};
-    if (sessionVal.isOpen === false && method !== 'manual' && method !== 'scanner') {
-      return res.status(403).json({
-        success: false,
-        error: 'Clock-in is currently closed for this rehearsal. Late arrivals cannot check in.',
-      });
-    }
+    const isSessionOpen = sessionVal.isOpen !== false;
 
-    // 2. Guard: Enforce geofence location verification if configured (skip for admin manual/scanner check-in)
-    // Developer/owner bypass — this user participates remotely and is exempt from geofence.
-    const REMOTE_EXEMPT_USERS = new Set(['8ILWjbl9IbgbuxBK9P23mB6pZBt1']);
-    const isRemoteExempt = REMOTE_EXEMPT_USERS.has(targetUserId) || method === 'manual' || method === 'scanner';
-
-    const isHQ = orgId === 'zone-001' || orgId === 'hq' || orgId === 'loveworld-singers-hq';
-    const candidateKeys = [
-      effectiveChurchId ? `geofence_${effectiveChurchId}` : null,
-      orgId ? `geofence_${orgId}` : null,
-      isHQ ? 'geofence_hq' : null,
-      isHQ ? 'geofence' : null,
-    ].filter(Boolean) as string[];
-
+    // 2. Fetch and resolve authoritative geofence (newest HQ geofence wins across geofence_hq & geofence_zone-001)
+    const candidateKeys = getCandidateGeofenceKeys({
+      orgId,
+      churchId: effectiveChurchId,
+    });
     const geofenceSettings = await prisma.setting.findMany({
       where: { key: { in: candidateKeys } },
     });
+    const resolvedGeofence = resolveEffectiveGeofence({
+      orgId,
+      churchId: effectiveChurchId,
+      settings: geofenceSettings,
+    });
+    const geoVal: any = resolvedGeofence?.value || null;
 
-    let activeGeofenceSetting: (typeof geofenceSettings)[number] | null = null;
-    for (const k of candidateKeys) {
-      const match = geofenceSettings.find((s) => s.key === k);
-      if (match) {
-        activeGeofenceSetting = match;
-        break;
-      }
+    const securityVerdict = evaluateCheckInSecurity({
+      callerUserId,
+      callerRole: auth?.role,
+      callerAdminScreens: auth?.adminScreens,
+      body: req.body || {},
+      isSessionOpen,
+      geofenceValue: geoVal,
+      resolvedTargetUserId: targetUserId,
+    });
+
+    if (!securityVerdict.ok) {
+      return res.status(securityVerdict.status || 403).json({
+        success: false,
+        error: securityVerdict.error || 'Clock-in rejected.',
+      });
     }
 
-    const geoVal: any = activeGeofenceSetting?.value;
-    if (!isRemoteExempt && geoVal && geoVal.isEnabled !== false && geoVal.latitude != null && geoVal.longitude != null) {
-      const userLat = latitude != null ? parseFloat(latitude) : null;
-      const userLon = longitude != null ? parseFloat(longitude) : null;
-
-      if (userLat == null || userLon == null || isNaN(userLat) || isNaN(userLon)) {
-        return res.status(400).json({
-          success: false,
-          error: 'Location coordinates are required to verify attendance at the rehearsal venue.',
-        });
-      }
-
-      const venueLat = parseFloat(geoVal.latitude);
-      const venueLon = parseFloat(geoVal.longitude);
-      const allowedRadius = parseFloat(geoVal.radius) || 250;
-      const distance = calculateDistance(userLat, userLon, venueLat, venueLon);
-
-      if (distance > allowedRadius) {
-        return res.status(403).json({
-          success: false,
-          error: `You are outside the rehearsal venue (${Math.round(distance)}m away from ${geoVal.venueName || 'venue'}). Maximum allowed distance is ${Math.round(allowedRadius)}m.`,
-        });
-      }
-    }
+    targetUserId = securityVerdict.targetUserId;
 
     // 3. Guard: Enforce ONLY ONCE A DAY clock-in rule (skip if unmatched manual entry by admin)
     const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);

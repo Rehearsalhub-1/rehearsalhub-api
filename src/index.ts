@@ -422,14 +422,10 @@ httpServer.listen(PORT, async () => {
           });
           if (already) return;
 
-          const isHQ = orgId === 'zone-001' || orgId === 'hq' || orgId === 'loveworld-singers-hq';
-          const geoKeys = [`geofence_${orgId}`, isHQ ? 'geofence_hq' : null, isHQ ? 'geofence' : null].filter(Boolean) as string[];
+          const { getCandidateGeofenceKeys, resolveEffectiveGeofence } = await import('./services/attendanceGeofence.logic');
+          const geoKeys = getCandidateGeofenceKeys({ orgId });
           const geoSettings = await prisma.setting.findMany({ where: { key: { in: geoKeys } } });
-          let geoVal: any = null;
-          for (const k of geoKeys) {
-            const match = geoSettings.find(s => s.key === k);
-            if (match) { geoVal = match.value; break; }
-          }
+          const geoVal: any = resolveEffectiveGeofence({ orgId, settings: geoSettings })?.value || null;
           const eventName = (typeof geoVal?.activeEventName === 'string' && geoVal.activeEventName.trim())
             ? geoVal.activeEventName.trim()
             : 'General Rehearsal';
