@@ -2,10 +2,15 @@ import { Router, Request, Response } from 'express';
 import crypto from 'crypto';
 import prisma from '../lib/prisma';
 import { requireAuth, requireTenantAdmin } from '../auth/auth.middleware';
+import { broadcast, broadcastToUsers } from '../ws/wsServer';
+import { sendExpoPushToUsers, shapeNotification } from './notifications.routes';
 import {
+  HQ_ALL_ZONE_IDS,
+  buildClockInReminderPayload,
   canActAsAttendanceAdmin,
   evaluateCheckInSecurity,
   getCandidateGeofenceKeys,
+  hasDelegatedAdminScreen,
   isHQGeofenceZone,
   parseQrTargetUserId,
   resolveEffectiveGeofence,
@@ -598,6 +603,224 @@ router.post('/code', requireAuth, requireTenantAdmin, async (req: Request, res: 
   } catch (err) {
     console.error('[attendance/code:POST]', err);
     res.status(500).json({ success: false, error: 'Failed to update attendance code' });
+  }
+});
+
+/** POST /attendance/remind — Send "Remember to clock in" push & in-app reminder to singers */
+router.post('/remind', requireAuth, requireTenantAdmin, async (req: Request, res: Response) => {
+  try {
+    const auth = res.locals.auth;
+    const canRemind =
+      canActAsAttendanceAdmin(auth?.role, auth?.adminScreens) ||
+      hasDelegatedAdminScreen(auth?.adminScreens, 'geofence') ||
+      hasDelegatedAdminScreen(auth?.adminScreens, 'notifications');
+
+    if (!canRemind) {
+      return res.status(403).json({
+        success: false,
+        error: 'Forbidden: Only coordinators and admins can send clock-in reminders.',
+      });
+    }
+
+    const {
+      zoneId,
+      churchId,
+      subGroupId,
+      groupId,
+      title,
+      message,
+      body,
+      includeAlreadyClockedIn = false,
+    } = req.body || {};
+
+    const effectiveChurchId =
+      churchId ||
+      subGroupId ||
+      groupId ||
+      (req.tenant?.mode === 'church' ? req.tenant?.effectiveChurchId : null) ||
+      null;
+
+    let effectiveOrgId =
+      zoneId ||
+      req.tenant?.effectiveZoneId ||
+      auth?.zoneId ||
+      'zone-001';
+
+    if (effectiveOrgId === 'global' || effectiveOrgId === 'all' || effectiveOrgId === 'hq') {
+      effectiveOrgId = 'zone-001';
+    }
+
+    if (!effectiveOrgId && effectiveChurchId) {
+      const grp = await prisma.group.findUnique({
+        where: { id: String(effectiveChurchId) },
+        select: { organizationId: true },
+      });
+      effectiveOrgId = grp?.organizationId || 'zone-001';
+    }
+
+    const orgRecord = await prisma.organization
+      .findUnique({ where: { id: effectiveOrgId }, select: { id: true } })
+      .catch(() => null);
+    const validOrgId = orgRecord?.id || null;
+
+    const ACTIVE_STATUSES = ['ACTIVE', 'active'];
+    let targetMembers: Array<{ userId: string }> = [];
+    let scopeChannel: string = validOrgId || 'zone-001';
+
+    if (effectiveChurchId) {
+      targetMembers = await prisma.membership.findMany({
+        where: {
+          groupId: String(effectiveChurchId),
+          status: { in: ACTIVE_STATUSES },
+        },
+        select: { userId: true },
+      });
+      scopeChannel = `church_${effectiveChurchId}`;
+    } else if (isHQGeofenceZone(effectiveOrgId) && effectiveOrgId === 'zone-001') {
+      targetMembers = await prisma.membership.findMany({
+        where: {
+          organizationId: { in: HQ_ALL_ZONE_IDS },
+          status: { in: ACTIVE_STATUSES },
+        },
+        select: { userId: true },
+      });
+      scopeChannel = 'zone-001';
+    } else {
+      targetMembers = await prisma.membership.findMany({
+        where: {
+          organizationId: effectiveOrgId,
+          status: { in: ACTIVE_STATUSES },
+        },
+        select: { userId: true },
+      });
+      scopeChannel = effectiveOrgId;
+    }
+
+    const senderId = String(auth?.userId || auth?.id || '').trim();
+    let candidateUserIds = Array.from(
+      new Set(targetMembers.map((m) => m.userId).filter((uid) => Boolean(uid) && uid !== senderId))
+    );
+
+    let skippedAlreadyClockedInCount = 0;
+    if (!includeAlreadyClockedIn && candidateUserIds.length > 0) {
+      const now = new Date();
+      const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+      const endOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+      const clockedInToday = await prisma.attendance.findMany({
+        where: {
+          userId: { in: candidateUserIds },
+          ...(effectiveChurchId
+            ? {}
+            : isHQGeofenceZone(effectiveOrgId) && effectiveOrgId === 'zone-001'
+            ? { organizationId: { in: HQ_ALL_ZONE_IDS } }
+            : { organizationId: effectiveOrgId }),
+          OR: [
+            { checkInTime: { gte: startOfDay, lte: endOfDay } },
+            { createdAt: { gte: startOfDay, lte: endOfDay } },
+          ],
+        },
+        select: { userId: true },
+      });
+      const alreadySet = new Set(clockedInToday.map((a) => a.userId));
+      const beforeCount = candidateUserIds.length;
+      candidateUserIds = candidateUserIds.filter((uid) => !alreadySet.has(uid));
+      skippedAlreadyClockedInCount = beforeCount - candidateUserIds.length;
+    }
+
+    let validRecipientIds: string[] = [];
+    if (candidateUserIds.length > 0) {
+      const existingUsers = await prisma.user.findMany({
+        where: { id: { in: candidateUserIds } },
+        select: { id: true },
+      });
+      validRecipientIds = existingUsers.map((u) => u.id);
+    }
+
+    let validSenderId: string | null = null;
+    let senderName = 'Admin';
+    if (senderId) {
+      const sUser = await prisma.user
+        .findUnique({
+          where: { id: senderId },
+          select: { id: true, firstName: true, lastName: true, email: true },
+        })
+        .catch(() => null);
+      if (sUser) {
+        validSenderId = sUser.id;
+        senderName =
+          [sUser.firstName, sUser.lastName].filter(Boolean).join(' ').trim() ||
+          sUser.email ||
+          'Admin';
+      }
+    }
+
+    const notifId = `notif_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const reminder = buildClockInReminderPayload({
+      title,
+      message: message || body,
+      notificationId: notifId,
+      zoneId: effectiveOrgId,
+      churchId: effectiveChurchId,
+    });
+
+    const notif = await prisma.notification.create({
+      data: {
+        id: notifId,
+        title: reminder.title,
+        body: reminder.body,
+        type: reminder.type,
+        category: reminder.category,
+        priority: reminder.priority,
+        actionUrl: reminder.actionUrl,
+        organizationId: validOrgId,
+        senderId: validSenderId,
+      },
+    });
+
+    if (validRecipientIds.length > 0) {
+      try {
+        await prisma.notificationDelivery.createMany({
+          data: validRecipientIds.map((uid) => ({
+            id: `del_${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${uid}`,
+            notificationId: notifId,
+            userId: uid,
+            isRead: false,
+          })),
+          skipDuplicates: true,
+        });
+      } catch (delErr) {
+        console.warn('[attendance:remind:deliveries]', delErr);
+      }
+    }
+
+    const shaped = {
+      ...shapeNotification(notif, false, senderName),
+      data: reminder.data,
+    };
+
+    if (scopeChannel) {
+      broadcast('notifications', scopeChannel, shaped);
+    }
+    if (validRecipientIds.length > 0) {
+      broadcastToUsers('notifications', validRecipientIds, shaped);
+      sendExpoPushToUsers(validRecipientIds, reminder.push).catch((e) =>
+        console.warn('[ExpoPush:clockin_reminder]', e)
+      );
+    }
+
+    res.status(201).json({
+      success: true,
+      message: 'Clock-in reminder sent',
+      recipientCount: validRecipientIds.length,
+      skippedAlreadyClockedInCount,
+      data: shaped,
+    });
+  } catch (err: any) {
+    console.error('[attendance:remind]', err);
+    res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to send clock-in reminder',
+    });
   }
 });
 

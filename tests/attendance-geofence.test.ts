@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildClockInReminderPayload,
   evaluateCheckInSecurity,
   getCandidateGeofenceKeys,
   getMirroredGeofenceKeys,
@@ -268,3 +269,16 @@ test('evaluateCheckInSecurity permits verified admin QR scanner and manual check
   assert.equal(delegatedAdminManual.ok, true);
   assert.equal(delegatedAdminManual.allowManualNameLookup, true);
 });
+
+test('buildClockInReminderPayload defaults to "Remember to clock in" and deep-links to Settings clock-in', () => {
+  const reminder = buildClockInReminderPayload({
+    notificationId: 'notif_123',
+    zoneId: 'zone-001',
+  });
+  assert.equal(reminder.title, 'Remember to Clock In');
+  assert.equal(reminder.body, 'Remember to clock in');
+  assert.equal(reminder.push.priority, 'high');
+  assert.equal(reminder.push.data.screen, 'Settings');
+  assert.equal(reminder.push.data.params.openClockIn, true);
+});
+

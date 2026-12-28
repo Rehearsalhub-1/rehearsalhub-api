@@ -392,7 +392,23 @@ const handleCreateNotification = async (req: Request, res: Response) => {
       }
     }
 
-    const shaped = shapeNotification(notif, false, senderName);
+    const isClockInNotice =
+      /\bclock[\s-]?in\b/i.test(`${title || ''} ${text}`) ||
+      (typeof actionUrl === 'string' && actionUrl.includes('attendance'));
+
+    const pushData = {
+      notificationId: notifId,
+      category,
+      type: isClockInNotice ? 'clockin_reminder' : type,
+      actionUrl: actionUrl || (isClockInNotice ? '/pages/attendance' : null),
+      screen: isClockInNotice ? 'Settings' : 'Notifications',
+      ...(isClockInNotice ? { params: { openClockIn: true } } : {}),
+    };
+
+    const shaped = {
+      ...shapeNotification(notif, false, senderName),
+      data: pushData,
+    };
     if (scopeChannel) {
       broadcast('notifications', scopeChannel, shaped);
     }
@@ -402,16 +418,10 @@ const handleCreateNotification = async (req: Request, res: Response) => {
       sendExpoPushToUsers(validRecipientIds, {
         title: title || 'Notification',
         body: text,
-        priority: priority === 'high' ? 'high' : 'default',
+        priority: priority === 'high' || isClockInNotice ? 'high' : 'default',
         channelId: 'default',
         sound: 'default',
-        data: {
-          notificationId: notifId,
-          category,
-          type,
-          actionUrl: actionUrl || null,
-          screen: 'Notifications',
-        },
+        data: pushData,
       }).catch((e) => console.warn('[ExpoPush:broadcast]', e));
     }
 

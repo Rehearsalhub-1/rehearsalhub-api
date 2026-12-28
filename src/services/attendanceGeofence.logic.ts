@@ -251,6 +251,56 @@ export interface CheckInSecurityEvaluation {
   isRemoteExempt: boolean;
 }
 
+export const HQ_ALL_ZONE_IDS = Array.from(HQ_GEOFENCE_ZONE_IDS);
+
+export function buildClockInReminderPayload(params?: {
+  title?: string | null;
+  message?: string | null;
+  notificationId?: string | null;
+  zoneId?: string | null;
+  churchId?: string | null;
+}) {
+  const title =
+    (typeof params?.title === 'string' && params.title.trim()) ||
+    'Remember to Clock In';
+  const body =
+    (typeof params?.message === 'string' && params.message.trim()) ||
+    'Remember to clock in';
+  const scopeKey = params?.churchId || params?.zoneId || 'zone-001';
+  const notificationId = params?.notificationId || null;
+
+  const data = {
+    notificationId,
+    type: 'clockin_reminder',
+    category: 'reminder',
+    actionUrl: '/pages/attendance',
+    screen: 'Settings',
+    params: { openClockIn: true },
+    zoneId: params?.zoneId || null,
+    churchId: params?.churchId || null,
+  };
+
+  return {
+    title,
+    body,
+    type: 'info' as const,
+    category: 'reminder' as const,
+    priority: 'high' as const,
+    actionUrl: '/pages/attendance',
+    data,
+    push: {
+      title,
+      body,
+      priority: 'high' as const,
+      channelId: 'default',
+      sound: 'default' as const,
+      collapseId: `clockin_reminder_${scopeKey}`,
+      tag: `clockin_reminder_${scopeKey}`,
+      data,
+    },
+  };
+}
+
 /**
  * Evaluates identity, anti-spoofing, mock-GPS, and geofence distance constraints
  * for `POST /attendance` and `POST /attendance/check-in`.

@@ -3,6 +3,7 @@ import { z } from 'zod';
 import prisma from '../lib/prisma';
 import { requireAuth } from '../auth/auth.middleware';
 import { canManageAllTenants, canManageTenant } from '../auth/permissions';
+import { broadcast } from '../ws/wsServer';
 import {
   getMirroredGeofenceKeys,
   hasDelegatedAdminScreen,
@@ -40,6 +41,11 @@ function isHQGeofenceSettingKey(key: string): boolean {
 /** GET /settings/:id */
 router.get('/:id', requireAuth, async (req: Request, res: Response) => {
   try {
+    // Never cache settings/geofence reads so venue updates take effect immediately everywhere
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+
     const parsed = idSchema.safeParse(req.params.id);
     if (!parsed.success) return res.status(400).json({ success: false, error: 'Invalid id' });
     const key = parsed.data;
@@ -111,6 +117,7 @@ router.put('/:id', requireAuth, async (req: Request, res: Response) => {
         create: { key: targetKey, value: bodyData },
       });
       if (targetKey === key) primaryUpdated = saved;
+      broadcast('settings', targetKey, saved.value);
     }
 
     res.json({ success: true, data: (primaryUpdated?.value ?? bodyData) });
@@ -155,6 +162,7 @@ router.patch('/:id', requireAuth, async (req: Request, res: Response) => {
         create: { key: targetKey, value: nextVal },
       });
       if (targetKey === key) primaryUpdated = saved;
+      broadcast('settings', targetKey, saved.value);
     }
 
     res.json({ success: true, data: (primaryUpdated?.value ?? nextVal) });
