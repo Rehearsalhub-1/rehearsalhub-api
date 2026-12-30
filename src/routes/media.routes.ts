@@ -1,6 +1,7 @@
-import { Router, Request, Response } from 'express';
+import { Router, Request, Response, NextFunction } from 'express';
 import prisma from '../lib/prisma';
-import { requireAuth, requireAdminScreen } from '../auth/auth.middleware';
+import { requireAuth } from '../auth/auth.middleware';
+import { isHQRole } from '../auth/permissions';
 import { broadcast } from '../ws/wsServer';
 import { isHQGeofenceZone } from '../services/attendanceGeofence.logic';
 import {
@@ -10,9 +11,27 @@ import {
 } from '../services/mediaClassification.logic';
 
 const router = Router();
-const requireMediaEditor = requireAdminScreen('media', 'master_library', 'programs');
 
-function shapeMedia(m: any) {
+function requireHQMediaAdmin(req: Request, res: Response, next: NextFunction) {
+  const auth = res.locals.auth;
+  if (isHQRole(auth?.role) || Boolean(req.tenant?.isHQAdmin)) {
+    return next();
+  }
+  return res.status(403).json({
+    success: false,
+    error: 'Forbidden: Only Headquarters administrators can manage Media Studio.',
+  });
+}
+
+export interface MediaStudioMeta {
+  description?: string;
+  category?: string;
+  vocalPart?: string;
+  isFeatured?: boolean;
+  visibility?: 'published' | 'unlisted';
+}
+
+function shapeMedia(m: any, meta?: MediaStudioMeta | null) {
   const url = m.url || m.videoUrl || '';
   const effectiveType = inferEffectiveMediaType({
     type: m.type,
@@ -28,6 +47,7 @@ function shapeMedia(m: any) {
     null;
   const fallbackPrefix = effectiveType === 'video' ? 'Rehearsal Video' : 'Rehearsal Asset';
   const title = cleanMediaDisplayTitle(m.title || m.name, m.createdAt, fallbackPrefix);
+  const visibility = meta?.visibility === 'unlisted' ? 'unlisted' : 'published';
 
   return {
     id: m.id,
@@ -41,6 +61,11 @@ function shapeMedia(m: any) {
     folder: m.folder || 'general',
     size: m.size ? Number(m.size) : 0,
     format: m.mimeType || m.format || null,
+    description: typeof meta?.description === 'string' ? meta.description : '',
+    category: typeof meta?.category === 'string' && meta.category.trim() ? meta.category.trim() : null,
+    vocalPart: typeof meta?.vocalPart === 'string' && meta.vocalPart.trim() ? meta.vocalPart.trim() : null,
+    isFeatured: Boolean(meta?.isFeatured),
+    visibility,
     views: m.views || 0,
     likes: m.likes || 0,
     organizationId: m.organizationId || null,
@@ -53,6 +78,25 @@ function shapeMedia(m: any) {
   };
 }
 
+async function clearOtherFeaturedVideos(exceptMediaId: string) {
+  try {
+    const featuredRows = await prisma.setting.findMany({
+      where: { key: { startsWith: 'media_meta_' } },
+    });
+    for (const row of featuredRows) {
+      const val = row.value && typeof row.value === 'object' ? (row.value as any) : null;
+      if (val?.isFeatured && row.key !== `media_meta_${exceptMediaId}`) {
+        await prisma.setting.update({
+          where: { key: row.key },
+          data: { value: { ...val, isFeatured: false } },
+        });
+      }
+    }
+  } catch (err) {
+    console.warn('[media:clearOtherFeaturedVideos]', err);
+  }
+}
+
 // GET /media - List media
 router.get('/', requireAuth, async (req: Request, res: Response) => {
   try {
@@ -60,13 +104,13 @@ router.get('/', requireAuth, async (req: Request, res: Response) => {
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
 
-    const { folder, type, zoneId, search } = req.query as Record<string, string>;
+    const { folder, type, zoneId, search, includeUnlisted } = req.query as Record<string, string>;
     const effectiveZoneId = zoneId || req.tenant?.effectiveZoneId || 'zone-001';
     const normalizedRequestedType = type ? type.trim().toLowerCase() : '';
+    const showUnlisted = includeUnlisted === 'true' || includeUnlisted === '1';
 
     const andConditions: any[] = [];
 
-    // Tenancy Filter: Strictly isolate regional zones; HQ sub-groups share HQ ('zone-001' + null global HQ items)
     if (effectiveZoneId && effectiveZoneId !== 'all' && effectiveZoneId !== 'global') {
       if (isHQGeofenceZone(effectiveZoneId)) {
         const hqOrgs = Array.from(new Set([effectiveZoneId, 'zone-001']));
@@ -97,8 +141,6 @@ router.get('/', requireAuth, async (req: Request, res: Response) => {
 
     if (normalizedRequestedType && normalizedRequestedType !== 'all') {
       if (normalizedRequestedType === 'video') {
-        // Capture explicit video types, video folders, MP4/MOV uploads, and YouTube/Vimeo links
-        // even when legacy uploads defaulted the `type` column to 'AUDIO'.
         andConditions.push({
           OR: [
             { type: { in: ['video', 'VIDEO', 'Video'] } },
@@ -144,15 +186,46 @@ router.get('/', requireAuth, async (req: Request, res: Response) => {
     });
 
     const R2_DOMAIN = process.env.R2_PUBLIC_URL || 'r2.dev';
-    let shapedAssets = assets
-      .filter((a) => {
-        const url = (a as any).url || (a as any).videoUrl || '';
-        return url.includes('r2.dev') || url.includes(R2_DOMAIN) || !url.includes('cloudinary.com');
-      })
-      .map(shapeMedia);
+    const r2Filtered = assets.filter((a) => {
+      const url = (a as any).url || (a as any).videoUrl || '';
+      return url.includes('r2.dev') || url.includes(R2_DOMAIN) || !url.includes('cloudinary.com');
+    });
+
+    const metaMap = new Map<string, MediaStudioMeta>();
+    if (r2Filtered.length > 0) {
+      const candidateIdsForMeta =
+        normalizedRequestedType === 'video' || r2Filtered.length <= 400
+          ? r2Filtered.map((a) => `media_meta_${a.id}`)
+          : r2Filtered
+              .filter(
+                (a) =>
+                  String(a.type || '').toLowerCase() === 'video' ||
+                  String(a.folder || '').toLowerCase().startsWith('video') ||
+                  /\.(mp4|mov|m4v|m3u8)$/i.test(a.url) ||
+                  /youtube\.com|youtu\.be|vimeo\.com/i.test(a.url)
+              )
+              .map((a) => `media_meta_${a.id}`);
+
+      if (candidateIdsForMeta.length > 0) {
+        const metaRows = await prisma.setting
+          .findMany({ where: { key: { in: candidateIdsForMeta } } })
+          .catch(() => []);
+        for (const row of metaRows) {
+          if (row.value && typeof row.value === 'object') {
+            metaMap.set(row.key.slice('media_meta_'.length), row.value as MediaStudioMeta);
+          }
+        }
+      }
+    }
+
+    let shapedAssets = r2Filtered.map((a) => shapeMedia(a, metaMap.get(a.id)));
 
     if (normalizedRequestedType && normalizedRequestedType !== 'all') {
       shapedAssets = shapedAssets.filter((item) => item.type === normalizedRequestedType);
+    }
+
+    if (!showUnlisted) {
+      shapedAssets = shapedAssets.filter((item) => item.visibility !== 'unlisted');
     }
 
     res.json({ success: true, count: shapedAssets.length, data: shapedAssets });
@@ -165,7 +238,7 @@ router.get('/', requireAuth, async (req: Request, res: Response) => {
 // GET /media/categories - List media folders/categories
 router.get('/categories', requireAuth, async (_req: Request, res: Response) => {
   try {
-    const defaultCategories = ['Rehearsal', 'Praise Night', 'Vocal Parts', 'Live', 'Special Events'];
+    const defaultCategories = ['Praise Night', 'Rehearsal', 'Vocal Parts', 'Specials'];
     res.json({ success: true, count: defaultCategories.length, data: defaultCategories.map((name) => ({ name, title: name })) });
   } catch (err) {
     res.json({ success: true, count: 0, data: [] });
@@ -177,15 +250,22 @@ router.get('/:id', requireAuth, async (req: Request, res: Response) => {
   try {
     const asset = await prisma.mediaAsset.findUnique({ where: { id: req.params.id } });
     if (!asset) return res.status(404).json({ success: false, error: 'Media not found' });
-    res.json({ success: true, data: shapeMedia(asset) });
+    const metaRow = await prisma.setting
+      .findUnique({ where: { key: `media_meta_${asset.id}` } })
+      .catch(() => null);
+    const meta =
+      metaRow?.value && typeof metaRow.value === 'object'
+        ? (metaRow.value as MediaStudioMeta)
+        : null;
+    res.json({ success: true, data: shapeMedia(asset, meta) });
   } catch (err) {
     console.error('[media:get:id]', err);
     res.status(500).json({ success: false, error: 'Failed to load media asset' });
   }
 });
 
-// POST /media - Create media item
-router.post('/', requireAuth, requireMediaEditor, async (req: Request, res: Response) => {
+// POST /media - Create media item (HQ Admins only)
+router.post('/', requireAuth, requireHQMediaAdmin, async (req: Request, res: Response) => {
   try {
     const body = req.body || {};
     const id = body.id || `media_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -231,65 +311,133 @@ router.post('/', requireAuth, requireMediaEditor, async (req: Request, res: Resp
       },
     });
 
-    broadcast('media', id, shapeMedia(created));
-    res.status(201).json({ success: true, data: shapeMedia(created) });
+    const meta: MediaStudioMeta = {
+      description: typeof body.description === 'string' ? body.description.trim() : '',
+      category: typeof body.category === 'string' ? body.category.trim() : undefined,
+      vocalPart: typeof body.vocalPart === 'string' ? body.vocalPart.trim() : undefined,
+      isFeatured: Boolean(body.isFeatured),
+      visibility: body.visibility === 'unlisted' ? 'unlisted' : 'published',
+    };
+
+    if (
+      meta.description ||
+      meta.category ||
+      meta.vocalPart ||
+      meta.isFeatured ||
+      meta.visibility === 'unlisted'
+    ) {
+      if (meta.isFeatured) {
+        await clearOtherFeaturedVideos(id);
+      }
+      await prisma.setting
+        .upsert({
+          where: { key: `media_meta_${id}` },
+          create: { key: `media_meta_${id}`, value: meta as any },
+          update: { value: meta as any },
+        })
+        .catch((e) => console.warn('[media:post:meta]', e));
+    }
+
+    const shaped = shapeMedia(created, meta);
+    broadcast('media', orgId, shaped);
+    broadcast('media', 'zone-001', shaped);
+    res.status(201).json({ success: true, data: shaped });
   } catch (err) {
     console.error('[media:post]', err);
     res.status(500).json({ success: false, error: 'Failed to create media' });
   }
 });
 
-// PATCH /media/:id - Update media item
-router.patch('/:id', requireAuth, requireMediaEditor, async (req: Request, res: Response) => {
+// PATCH /media/:id - Update media item (HQ Admins only)
+router.patch('/:id', requireAuth, requireHQMediaAdmin, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const auth = res.locals.auth;
-
     const updates = req.body || {};
-    const updateData: any = {};
-    if (updates.title !== undefined || updates.name !== undefined) updateData.title = (updates.title || updates.name).trim();
-    if (updates.url !== undefined || updates.videoUrl !== undefined) updateData.url = updates.url || updates.videoUrl;
-    if (updates.thumbnailUrl !== undefined || updates.thumbnail !== undefined) updateData.thumbnail = updates.thumbnailUrl || updates.thumbnail;
-    if (updates.type !== undefined) updateData.type = updates.type;
-    if (updates.folder !== undefined) updateData.folder = updates.folder;
-    if (updates.views !== undefined) updateData.views = Number(updates.views);
-    if (updates.likes !== undefined) updateData.likes = Number(updates.likes);
 
-    const effectiveZoneId = req.tenant?.effectiveZoneId || 'zone-001';
     const existing = await prisma.mediaAsset.findUnique({ where: { id } });
     if (!existing) return res.status(404).json({ success: false, error: 'Media not found' });
-    if (existing.organizationId !== effectiveZoneId && auth?.role !== 'hq_admin') {
-      return res.status(403).json({ success: false, error: 'Forbidden' });
+
+    const updateData: any = {};
+    if (updates.title !== undefined || updates.name !== undefined) {
+      updateData.title = String(updates.title ?? updates.name ?? '').trim() || existing.title;
+    }
+    if (updates.url !== undefined || updates.videoUrl !== undefined) {
+      updateData.url = String(updates.url ?? updates.videoUrl ?? '').trim();
+    }
+    if (updates.thumbnailUrl !== undefined || updates.thumbnail !== undefined) {
+      const nextThumb = updates.thumbnailUrl ?? updates.thumbnail;
+      updateData.thumbnail = nextThumb ? String(nextThumb).trim() : null;
+    }
+    if (updates.type !== undefined) updateData.type = updates.type;
+    if (updates.folder !== undefined) updateData.folder = updates.folder;
+
+    const updated =
+      Object.keys(updateData).length > 0
+        ? await prisma.mediaAsset.update({
+            where: { id },
+            data: updateData,
+          })
+        : existing;
+
+    const metaKey = `media_meta_${id}`;
+    const existingMetaRow = await prisma.setting
+      .findUnique({ where: { key: metaKey } })
+      .catch(() => null);
+    const prevMeta: MediaStudioMeta =
+      existingMetaRow?.value && typeof existingMetaRow.value === 'object'
+        ? (existingMetaRow.value as MediaStudioMeta)
+        : {};
+
+    const nextMeta: MediaStudioMeta = {
+      ...prevMeta,
+      ...(updates.description !== undefined
+        ? { description: String(updates.description || '').trim() }
+        : {}),
+      ...(updates.category !== undefined
+        ? { category: updates.category ? String(updates.category).trim() : '' }
+        : {}),
+      ...(updates.vocalPart !== undefined
+        ? { vocalPart: updates.vocalPart ? String(updates.vocalPart).trim() : '' }
+        : {}),
+      ...(updates.isFeatured !== undefined ? { isFeatured: Boolean(updates.isFeatured) } : {}),
+      ...(updates.visibility !== undefined
+        ? { visibility: updates.visibility === 'unlisted' ? 'unlisted' : 'published' }
+        : {}),
+    };
+
+    if (updates.isFeatured === true) {
+      await clearOtherFeaturedVideos(id);
     }
 
-    const updated = await prisma.mediaAsset.update({
-      where: { id },
-      data: updateData,
-    });
+    await prisma.setting
+      .upsert({
+        where: { key: metaKey },
+        create: { key: metaKey, value: nextMeta as any },
+        update: { value: nextMeta as any },
+      })
+      .catch((e) => console.warn('[media:patch:meta]', e));
 
-    broadcast('media', id, shapeMedia(updated));
-    res.json({ success: true, data: shapeMedia(updated) });
+    const shaped = shapeMedia(updated, nextMeta);
+    broadcast('media', updated.organizationId || 'zone-001', shaped);
+    broadcast('media', 'zone-001', shaped);
+    res.json({ success: true, data: shaped });
   } catch (err) {
     console.error('[media:patch]', err);
     res.status(500).json({ success: false, error: 'Failed to update media' });
   }
 });
 
-// DELETE /media/:id - Delete media item
-router.delete('/:id', requireAuth, requireMediaEditor, async (req: Request, res: Response) => {
+// DELETE /media/:id - Delete media item (HQ Admins only)
+router.delete('/:id', requireAuth, requireHQMediaAdmin, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const auth = res.locals.auth;
-
-    const effectiveZoneId = req.tenant?.effectiveZoneId || 'zone-001';
     const existing = await prisma.mediaAsset.findUnique({ where: { id } });
     if (!existing) return res.status(404).json({ success: false, error: 'Media not found' });
-    if (existing.organizationId !== effectiveZoneId && auth?.role !== 'hq_admin') {
-      return res.status(403).json({ success: false, error: 'Forbidden' });
-    }
 
     await prisma.mediaAsset.delete({ where: { id } });
-    broadcast('media', id, { id, deleted: true });
+    await prisma.setting.deleteMany({ where: { key: `media_meta_${id}` } }).catch(() => {});
+    broadcast('media', existing.organizationId || 'zone-001', { id, deleted: true });
+    broadcast('media', 'zone-001', { id, deleted: true });
     res.json({ success: true, data: { id, deleted: true } });
   } catch (err) {
     console.error('[media:delete]', err);
