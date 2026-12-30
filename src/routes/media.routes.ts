@@ -2,34 +2,49 @@ import { Router, Request, Response } from 'express';
 import prisma from '../lib/prisma';
 import { requireAuth, requireAdminScreen } from '../auth/auth.middleware';
 import { broadcast } from '../ws/wsServer';
+import { isHQGeofenceZone } from '../services/attendanceGeofence.logic';
+import {
+  cleanMediaDisplayTitle,
+  deriveYouTubeThumbnail,
+  inferEffectiveMediaType,
+} from '../services/mediaClassification.logic';
 
 const router = Router();
 const requireMediaEditor = requireAdminScreen('media', 'master_library', 'programs');
 
 function shapeMedia(m: any) {
-  const thumb = m.thumbnail || m.thumbnailUrl || null;
-  let title = (m.title || m.name || 'Untitled Media').trim();
-  if (/^[a-z0-9_-]{15,35}$/i.test(title)) {
-    const d = m.createdAt ? new Date(m.createdAt) : new Date();
-    const dateStr = d && !isNaN(d.getTime()) ? d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : '';
-    title = `Rehearsal Asset ${dateStr}`.trim();
-  }
+  const url = m.url || m.videoUrl || '';
+  const effectiveType = inferEffectiveMediaType({
+    type: m.type,
+    folder: m.folder,
+    url,
+    mimeType: m.mimeType || m.format,
+    title: m.title || m.name,
+  });
+  const thumb =
+    m.thumbnail ||
+    m.thumbnailUrl ||
+    (effectiveType === 'video' ? deriveYouTubeThumbnail(url) : null) ||
+    null;
+  const fallbackPrefix = effectiveType === 'video' ? 'Rehearsal Video' : 'Rehearsal Asset';
+  const title = cleanMediaDisplayTitle(m.title || m.name, m.createdAt, fallbackPrefix);
+
   return {
     id: m.id,
     title,
     name: title,
-    url: m.url || m.videoUrl || '',
-    videoUrl: m.url || m.videoUrl || '',
+    url,
+    videoUrl: effectiveType === 'video' ? url : (m.videoUrl || ''),
     thumbnailUrl: thumb,
     thumbnail: thumb,
-    type: (m.type || 'video').toLowerCase(),
+    type: effectiveType,
     folder: m.folder || 'general',
     size: m.size ? Number(m.size) : 0,
     format: m.mimeType || m.format || null,
     views: m.views || 0,
     likes: m.likes || 0,
     organizationId: m.organizationId || null,
-    zoneId: m.organizationId || 'global',
+    zoneId: m.organizationId || 'zone-001',
     groupId: m.groupId || null,
     subgroupId: m.groupId || null,
     churchId: m.groupId || null,
@@ -38,125 +53,109 @@ function shapeMedia(m: any) {
   };
 }
 
-// Helper to extract videos from media_videos table
-async function fetchMediaVideos(limit?: number, search?: string) {
-  try {
-    let query = `SELECT * FROM media_videos`;
-    if (search && search.trim()) {
-      const sanitized = search.trim().replace(/'/g, "''");
-      query += ` WHERE title ILIKE '%${sanitized}%' OR raw_data->>'title' ILIKE '%${sanitized}%'`;
-    }
-    query += ` ORDER BY COALESCE(created_at, (raw_data->>'createdAt')::timestamptz, NOW()) DESC`;
-
-    const rows: any[] = await prisma.$queryRawUnsafe(query);
-    if (!Array.isArray(rows)) return [];
-
-    return rows.map((v) => {
-      const raw = v.raw_data && typeof v.raw_data === 'object' ? v.raw_data : {};
-      const videoUrl = v.video_url || v.videoUrl || v.url || raw.videoUrl || raw.url || raw.mediaUrl || '';
-      const thumb = v.thumbnail || v.thumbnailUrl || raw.thumbnail || raw.thumbnailUrl || raw.imageUrl || null;
-      const title = v.title || raw.title || raw.name || 'Loveworld Video';
-      const views = v.views !== undefined && v.views !== null ? Number(v.views) : (raw.views ? Number(raw.views) : 0);
-      const category = v.type || raw.category || raw.genre?.[0] || 'Rehearsal';
-      const channel = v.created_by_name || v.createdByName || raw.createdByName || 'Loveworld Singers';
-      const createdAt = v.created_at || v.createdAt || raw.createdAt || new Date();
-
-      return {
-        id: String(v.id),
-        title,
-        name: title,
-        url: videoUrl,
-        videoUrl,
-        thumbnailUrl: thumb,
-        thumbnail: thumb,
-        type: 'video',
-        folder: 'videos',
-        size: 0,
-        format: 'video/mp4',
-        views,
-        likes: v.likes || raw.likes || 0,
-        organizationId: 'zone-001',
-        zoneId: 'zone-001',
-        groupId: null,
-        subgroupId: null,
-        churchId: null,
-        category,
-        channelName: channel,
-        createdAt,
-        updatedAt: createdAt,
-      };
-    });
-  } catch (err: any) {
-    console.warn('[media_videos query]:', err?.message);
-    return [];
-  }
-}
-
 // GET /media - List media
 router.get('/', requireAuth, async (req: Request, res: Response) => {
   try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+
     const { folder, type, zoneId, search } = req.query as Record<string, string>;
     const effectiveZoneId = zoneId || req.tenant?.effectiveZoneId || 'zone-001';
-    // No limit — return every record so admins see the full library
+    const normalizedRequestedType = type ? type.trim().toLowerCase() : '';
 
-    // Tenancy Filter: Strictly enforce organization / zone isolation so zones do not see other orgs' media
-    const whereClause: any = effectiveZoneId && effectiveZoneId !== 'all' && effectiveZoneId !== 'global'
-      ? { organizationId: effectiveZoneId }
-      : {};
+    const andConditions: any[] = [];
 
-    if (folder && folder !== 'all') {
-      whereClause.folder = folder;
-    } else {
-      whereClause.NOT = [
-        { folder: { startsWith: 'audiolab' } },
-        { folder: { startsWith: 'statuses' } },
-        { folder: { startsWith: 'takes' } },
-        { folder: { startsWith: 'avatars' } },
-        { folder: { startsWith: 'personal' } },
-      ];
+    // Tenancy Filter: Strictly isolate regional zones; HQ sub-groups share HQ ('zone-001' + null global HQ items)
+    if (effectiveZoneId && effectiveZoneId !== 'all' && effectiveZoneId !== 'global') {
+      if (isHQGeofenceZone(effectiveZoneId)) {
+        const hqOrgs = Array.from(new Set([effectiveZoneId, 'zone-001']));
+        andConditions.push({
+          OR: [
+            { organizationId: { in: hqOrgs } },
+            { organizationId: null },
+          ],
+        });
+      } else {
+        andConditions.push({ organizationId: effectiveZoneId });
+      }
     }
 
-    if (type && type !== 'all') {
-      whereClause.type = {
-        in: [type.toLowerCase(), type.toUpperCase(), type, type.charAt(0).toUpperCase() + type.slice(1)],
-      };
+    if (folder && folder !== 'all') {
+      andConditions.push({ folder });
+    } else {
+      andConditions.push({
+        NOT: [
+          { folder: { startsWith: 'audiolab' } },
+          { folder: { startsWith: 'statuses' } },
+          { folder: { startsWith: 'takes' } },
+          { folder: { startsWith: 'avatars' } },
+          { folder: { startsWith: 'personal' } },
+        ],
+      });
+    }
+
+    if (normalizedRequestedType && normalizedRequestedType !== 'all') {
+      if (normalizedRequestedType === 'video') {
+        // Capture explicit video types, video folders, MP4/MOV uploads, and YouTube/Vimeo links
+        // even when legacy uploads defaulted the `type` column to 'AUDIO'.
+        andConditions.push({
+          OR: [
+            { type: { in: ['video', 'VIDEO', 'Video'] } },
+            { folder: { in: ['video', 'videos', 'VIDEO', 'VIDEOS'] } },
+            { mimeType: { startsWith: 'video/', mode: 'insensitive' } },
+            { mimeType: { in: ['mp4', 'MP4', 'mov', 'MOV', 'm4v', 'M4V'] } },
+            { url: { contains: 'youtube.com', mode: 'insensitive' } },
+            { url: { contains: 'youtu.be', mode: 'insensitive' } },
+            { url: { contains: 'vimeo.com', mode: 'insensitive' } },
+            { url: { endsWith: '.mp4', mode: 'insensitive' } },
+            { url: { endsWith: '.mov', mode: 'insensitive' } },
+            { url: { endsWith: '.m4v', mode: 'insensitive' } },
+            { url: { endsWith: '.m3u8', mode: 'insensitive' } },
+          ],
+        });
+      } else {
+        andConditions.push({
+          type: {
+            in: [
+              normalizedRequestedType,
+              normalizedRequestedType.toUpperCase(),
+              normalizedRequestedType.charAt(0).toUpperCase() + normalizedRequestedType.slice(1),
+            ],
+          },
+        });
+      }
     }
 
     if (search && search.trim()) {
-      whereClause.title = {
-        contains: search.trim(),
-        mode: 'insensitive',
-      };
+      andConditions.push({
+        title: {
+          contains: search.trim(),
+          mode: 'insensitive',
+        },
+      });
     }
 
-    // Only query official media_assets table for the tenant. Never mix with user personal media or other zones.
+    const whereClause = andConditions.length > 0 ? { AND: andConditions } : {};
+
     const assets = await prisma.mediaAsset.findMany({
       where: whereClause,
       orderBy: { createdAt: 'desc' },
-      // No take — return all records
     });
 
-    // Filter to only R2/Cloudflare assets — exclude legacy Cloudinary URLs
     const R2_DOMAIN = process.env.R2_PUBLIC_URL || 'r2.dev';
-    const shapedAssets = assets
-      .filter(a => {
+    let shapedAssets = assets
+      .filter((a) => {
         const url = (a as any).url || (a as any).videoUrl || '';
         return url.includes('r2.dev') || url.includes(R2_DOMAIN) || !url.includes('cloudinary.com');
       })
       .map(shapeMedia);
 
-    // Also query media_videos to supply rehearsal and praise night videos
-    let combined = shapedAssets;
-    // Legacy media_videos has no reliable per-zone ownership. Only expose it
-    // for the legacy HQ zone; tenant media_assets remain strictly scoped above.
-    if ((!type || type.toLowerCase() === 'video' || type === 'all') && effectiveZoneId === 'zone-001') {
-      const videoRows = await fetchMediaVideos(undefined, search);
-      const existingIds = new Set(shapedAssets.map((a) => a.id));
-      const newVideos = videoRows.filter((v) => !existingIds.has(v.id));
-      combined = [...shapedAssets, ...newVideos];
+    if (normalizedRequestedType && normalizedRequestedType !== 'all') {
+      shapedAssets = shapedAssets.filter((item) => item.type === normalizedRequestedType);
     }
 
-    res.json({ success: true, count: combined.length, data: combined });
+    res.json({ success: true, count: shapedAssets.length, data: shapedAssets });
   } catch (err) {
     console.error('[media:get]', err);
     res.status(500).json({ success: false, error: 'Failed to load media assets' });
@@ -166,7 +165,7 @@ router.get('/', requireAuth, async (req: Request, res: Response) => {
 // GET /media/categories - List media folders/categories
 router.get('/categories', requireAuth, async (_req: Request, res: Response) => {
   try {
-    const defaultCategories = ['Rehearsal', 'Praise Night', 'Communion', 'Live', 'Music Videos', 'Special Events'];
+    const defaultCategories = ['Rehearsal', 'Praise Night', 'Vocal Parts', 'Live', 'Special Events'];
     res.json({ success: true, count: defaultCategories.length, data: defaultCategories.map((name) => ({ name, title: name })) });
   } catch (err) {
     res.json({ success: true, count: 0, data: [] });
@@ -203,13 +202,28 @@ router.post('/', requireAuth, requireMediaEditor, async (req: Request, res: Resp
       ? requestedOrg
       : (req.tenant?.effectiveZoneId || 'zone-001');
 
+    const mediaUrl = (body.url || body.videoUrl || '').trim();
+    const effectiveType = inferEffectiveMediaType({
+      type: body.type,
+      folder: body.folder,
+      url: mediaUrl,
+      mimeType: body.format || body.mimeType,
+      title: body.title || body.name,
+    });
+    const thumbnail =
+      body.thumbnail ||
+      body.thumbnailUrl ||
+      (effectiveType === 'video' ? deriveYouTubeThumbnail(mediaUrl) : null) ||
+      null;
+
     const created = await prisma.mediaAsset.create({
       data: {
         id,
         title: (body.title || body.name || 'Untitled Media').trim(),
-        url: body.url || body.videoUrl || '',
-        type: body.type || 'audio',
-        folder: body.folder || 'general',
+        url: mediaUrl,
+        thumbnail,
+        type: effectiveType,
+        folder: body.folder || (effectiveType === 'video' ? 'video' : 'general'),
         size: Number(body.size) || null,
         mimeType: body.format || body.mimeType || null,
         organizationId: orgId,
