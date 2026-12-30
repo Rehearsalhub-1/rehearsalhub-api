@@ -143,6 +143,10 @@ router.get('/personal', requireAuth, handleGetMyAttendance);
 /** GET /attendance/session — Get live clock-in status for a zone or church */
 router.get('/session', requireAuth, async (req: Request, res: Response) => {
   try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+
     const { zoneId, subGroupId, churchId } = req.query as { zoneId?: string; subGroupId?: string; churchId?: string };
     const effectiveChurchId = subGroupId || churchId || (req.tenant?.mode === 'church' ? req.tenant?.effectiveChurchId : null) || null;
     const effectiveScopeId = effectiveChurchId || zoneId || req.tenant?.effectiveZoneId || res.locals.auth?.zoneId || null;
@@ -151,7 +155,10 @@ router.get('/session', requireAuth, async (req: Request, res: Response) => {
     }
     const key = `clockin_session_${effectiveScopeId}`;
 
-    const setting = await prisma.setting.findUnique({ where: { key } });
+    let setting = await prisma.setting.findUnique({ where: { key } });
+    if (!setting && !effectiveChurchId && isHQGeofenceZone(effectiveScopeId) && effectiveScopeId !== 'zone-001') {
+      setting = await prisma.setting.findUnique({ where: { key: 'clockin_session_zone-001' } });
+    }
     const val: any = setting?.value || {};
 
     res.json({
@@ -160,6 +167,7 @@ router.get('/session', requireAuth, async (req: Request, res: Response) => {
         zoneId: effectiveScopeId,
         isOpen: val.isOpen !== false, // Defaults to true if never explicitly closed
         lastToggledAt: val.lastToggledAt || null,
+        lastReminderAt: val.lastReminderAt || null,
         toggledBy: val.toggledBy || null,
       },
     });
@@ -180,10 +188,16 @@ router.post('/session/toggle', requireAuth, requireTenantAdmin, async (req: Requ
       return res.status(400).json({ success: false, error: 'zoneId is required to toggle session' });
     }
     const key = `clockin_session_${effectiveScopeId}`;
+    const existing = await prisma.setting.findUnique({ where: { key } }).catch(() => null);
+    const prevVal: any = existing?.value && typeof existing.value === 'object' ? existing.value : {};
 
+    const nextOpen = Boolean(isOpen);
     const updatedValue = {
-      isOpen: Boolean(isOpen),
+      ...prevVal,
+      isOpen: nextOpen,
       lastToggledAt: new Date().toISOString(),
+      // Clear previous reminder timestamp when closing session so reopening starts fresh
+      ...(nextOpen ? {} : { lastReminderAt: null }),
       toggledBy: auth.userId || auth.id || 'Coordinator',
     };
 
@@ -193,12 +207,18 @@ router.post('/session/toggle', requireAuth, requireTenantAdmin, async (req: Requ
       create: { key, value: updatedValue },
     });
 
+    const payload = {
+      zoneId: effectiveScopeId,
+      ...updatedValue,
+    };
+    broadcast('attendance_session', effectiveScopeId, payload);
+    if (!effectiveChurchId && isHQGeofenceZone(effectiveScopeId)) {
+      broadcast('attendance_session', 'zone-001', payload);
+    }
+
     res.json({
       success: true,
-      data: {
-        zoneId: effectiveScopeId,
-        ...updatedValue,
-      },
+      data: payload,
     });
   } catch (err) {
     console.error('[attendance:session:toggle]', err);
@@ -657,6 +677,36 @@ router.post('/remind', requireAuth, requireTenantAdmin, async (req: Request, res
       });
       effectiveOrgId = grp?.organizationId || 'zone-001';
     }
+
+    // Block sending a clock-in reminder when clock-in is currently CLOSED for this scope
+    const sessionScopeId = effectiveChurchId || effectiveOrgId;
+    const sessionKey = `clockin_session_${sessionScopeId}`;
+    let sessionRow = await prisma.setting.findUnique({ where: { key: sessionKey } }).catch(() => null);
+    if (!sessionRow && !effectiveChurchId && isHQGeofenceZone(sessionScopeId) && sessionScopeId !== 'zone-001') {
+      sessionRow = await prisma.setting.findUnique({ where: { key: 'clockin_session_zone-001' } }).catch(() => null);
+    }
+    const sessionVal: any = sessionRow?.value && typeof sessionRow.value === 'object' ? sessionRow.value : {};
+    if (sessionVal.isOpen === false) {
+      return res.status(400).json({
+        success: false,
+        error: 'Clock-in is currently CLOSED. Please open clock-in first before sending a reminder.',
+      });
+    }
+
+    // Record lastReminderAt on the session so Android users opening the app shortly after still get alerted
+    const nowReminderIso = new Date().toISOString();
+    const nextSessionVal = {
+      ...sessionVal,
+      isOpen: true,
+      lastReminderAt: nowReminderIso,
+    };
+    await prisma.setting
+      .upsert({
+        where: { key: sessionKey },
+        update: { value: nextSessionVal },
+        create: { key: sessionKey, value: nextSessionVal },
+      })
+      .catch(() => {});
 
     const orgRecord = await prisma.organization
       .findUnique({ where: { id: effectiveOrgId }, select: { id: true } })
