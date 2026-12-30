@@ -53,17 +53,28 @@ export function shapeNotification(n: any, isRead = false, senderNameOverride?: s
 /** GET /notifications — Get notifications for current user */
 router.get('/', requireAuth, async (req: Request, res: Response) => {
   try {
+    // Prevent OS/HTTP ETag caching so read/unread state updates reflect immediately on Home bell dot
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+
     const auth = res.locals.auth;
     const userId = auth.userId as string;
     const effectiveOrgId = req.tenant?.effectiveZoneId || auth.zoneId || 'zone-001';
 
-    // Load user's dismissed notification IDs (persisted in profile_meta without schema changes)
+    // Load user's dismissed & broadcast-read notification IDs (persisted in profile_meta without schema changes)
     const metaRow = await prisma.setting
       .findUnique({ where: { key: `profile_meta_${userId}` } })
       .catch(() => null);
+    const metaVal: any = metaRow?.value && typeof metaRow.value === 'object' ? metaRow.value : {};
     const dismissedSet = new Set<string>(
-      Array.isArray((metaRow?.value as any)?.dismissedNotificationIds)
-        ? (metaRow?.value as any).dismissedNotificationIds.map(String)
+      Array.isArray(metaVal.dismissedNotificationIds)
+        ? metaVal.dismissedNotificationIds.map(String)
+        : []
+    );
+    const readBroadcastSet = new Set<string>(
+      Array.isArray(metaVal.readBroadcastIds)
+        ? metaVal.readBroadcastIds.map(String)
         : []
     );
 
@@ -129,7 +140,7 @@ router.get('/', requireAuth, async (req: Request, res: Response) => {
 
     for (const b of broadcasts) {
       if (!dismissedSet.has(b.id)) {
-        result.push(shapeNotification(b, false));
+        result.push(shapeNotification(b, readBroadcastSet.has(b.id)));
       }
     }
 
@@ -653,6 +664,69 @@ router.post('/send', requireAuth, async (req: Request, res: Response) => {
   }
 });
 
+async function persistSingleNotificationReadState(
+  userId: string,
+  notifId: string,
+  isRead: boolean
+) {
+  const now = new Date();
+  const existingUserDelivery = await prisma.notificationDelivery.findUnique({
+    where: { notificationId_userId: { notificationId: notifId, userId } },
+    select: { id: true },
+  });
+
+  if (existingUserDelivery) {
+    await prisma.notificationDelivery.update({
+      where: { notificationId_userId: { notificationId: notifId, userId } },
+      data: { isRead, readAt: isRead ? now : null },
+    });
+    return;
+  }
+
+  // Check if this notification uses NotificationDelivery rows at all.
+  // Pure 0-delivery broadcasts stay 0-delivery so marking read for one user
+  // never hides the broadcast from other users (`deliveries: { none: {} }`).
+  const anyDelivery = await prisma.notificationDelivery.findFirst({
+    where: { notificationId: notifId },
+    select: { id: true },
+  });
+
+  if (anyDelivery) {
+    await prisma.notificationDelivery.upsert({
+      where: { notificationId_userId: { notificationId: notifId, userId } },
+      create: {
+        id: `del_${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${userId}`,
+        notificationId: notifId,
+        userId,
+        isRead,
+        readAt: isRead ? now : null,
+      },
+      update: { isRead, readAt: isRead ? now : null },
+    });
+    return;
+  }
+
+  const metaKey = `profile_meta_${userId}`;
+  const metaRow = await prisma.setting.findUnique({ where: { key: metaKey } }).catch(() => null);
+  const metaVal: Record<string, any> =
+    metaRow?.value && typeof metaRow.value === 'object' ? { ...(metaRow.value as any) } : {};
+  const prevRead: string[] = Array.isArray(metaVal.readBroadcastIds)
+    ? metaVal.readBroadcastIds.map(String)
+    : [];
+  const readSet = new Set(prevRead);
+  if (isRead) {
+    readSet.add(notifId);
+  } else {
+    readSet.delete(notifId);
+  }
+  metaVal.readBroadcastIds = Array.from(readSet).slice(-300);
+  await prisma.setting.upsert({
+    where: { key: metaKey },
+    create: { key: metaKey, value: metaVal },
+    update: { value: metaVal },
+  });
+}
+
 /** POST /notifications/mark-read — Mark a single notification as read */
 router.post('/mark-read', requireAuth, async (req: Request, res: Response) => {
   try {
@@ -662,11 +736,7 @@ router.post('/mark-read', requireAuth, async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, error: 'notificationId is required' });
     }
 
-    await prisma.notificationDelivery.upsert({
-      where: { notificationId_userId: { notificationId: notifId, userId } },
-      create: { notificationId: notifId, userId, isRead: true, readAt: new Date() },
-      update: { isRead: true, readAt: new Date() },
-    });
+    await persistSingleNotificationReadState(userId, String(notifId), true);
 
     res.json({ success: true, message: 'Notification marked as read' });
   } catch (err) {
@@ -714,14 +784,21 @@ const markAllRead = async (req: Request, res: Response) => {
       });
 
       if (unrecordedBroadcasts.length > 0) {
-        await prisma.notificationDelivery.createMany({
-          data: unrecordedBroadcasts.map((b) => ({
-            notificationId: b.id,
-            userId,
-            isRead: true,
-            readAt: new Date(),
-          })),
-          skipDuplicates: true,
+        const metaKey = `profile_meta_${userId}`;
+        const metaRow = await prisma.setting.findUnique({ where: { key: metaKey } }).catch(() => null);
+        const metaVal: Record<string, any> =
+          metaRow?.value && typeof metaRow.value === 'object' ? { ...(metaRow.value as any) } : {};
+        const prevRead: string[] = Array.isArray(metaVal.readBroadcastIds)
+          ? metaVal.readBroadcastIds.map(String)
+          : [];
+        const merged = Array.from(
+          new Set([...prevRead, ...unrecordedBroadcasts.map((b) => String(b.id))])
+        ).slice(-300);
+        metaVal.readBroadcastIds = merged;
+        await prisma.setting.upsert({
+          where: { key: metaKey },
+          create: { key: metaKey, value: metaVal },
+          update: { value: metaVal },
         }).catch(() => {});
       }
     } catch (broadcastErr) {
@@ -755,11 +832,7 @@ router.patch('/:id', requireAuth, async (req: Request, res: Response) => {
           : req.body.read;
     const isRead = rawRead !== undefined ? Boolean(rawRead) : true;
 
-    await prisma.notificationDelivery.upsert({
-      where: { notificationId_userId: { notificationId: notifId, userId } },
-      create: { notificationId: notifId, userId, isRead, readAt: isRead ? new Date() : null },
-      update: { isRead, readAt: isRead ? new Date() : null },
-    });
+    await persistSingleNotificationReadState(userId, notifId, isRead);
 
     res.json({ success: true, message: `Notification marked as ${isRead ? 'read' : 'unread'}` });
   } catch (err) {
@@ -788,11 +861,7 @@ router.delete('/:id', requireAuth, async (req: Request, res: Response) => {
     }
 
     // Dismiss for user: mark delivery read AND record in profile_meta so it stays hidden on refresh
-    await prisma.notificationDelivery.upsert({
-      where: { notificationId_userId: { notificationId: id, userId } },
-      create: { notificationId: id, userId, isRead: true, readAt: new Date() },
-      update: { isRead: true, readAt: new Date() },
-    }).catch(() => {});
+    await persistSingleNotificationReadState(userId, id, true).catch(() => {});
 
     const metaKey = `profile_meta_${userId}`;
     const metaRow = await prisma.setting.findUnique({ where: { key: metaKey } }).catch(() => null);
